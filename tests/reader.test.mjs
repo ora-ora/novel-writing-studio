@@ -96,7 +96,7 @@ async function harness(modelText, modelStream = false) {
   const publicationRoute=await load(path.join(root,"app/api/publication/route.ts"));
   const publicRoute=await load(path.join(root,"app/api/library/route.ts"));
   const publicationUtilities=(await load(path.join(root,"lib/publication.ts"))).namespace;
-  const login=await admin.namespace.POST(new Request("https://novel.test/api/admin",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({password:environment.ADMIN_PASSWORD})}));
+  const login=await admin.namespace.POST(new Request("https://novel.test/api/admin",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({password:"123456"})}));
   const cookie=login.headers.get("set-cookie").split(";")[0];
   const identityHeaders=identity=>({cookie:cookie+(identity?`; novel_ws=${identity}`:"")});
   function get(params = {}, identity = workspace) {
@@ -127,7 +127,7 @@ test("management auth protects all private APIs, rejects forged cookies and cros
   assert.equal((await h.raw.POST(new Request(request,{method:"POST",headers:{cookie:h.cookie,Origin:"https://evil.test","Content-Type":"application/json"},body:JSON.stringify({action:"createProject",title:"should not exist"})}))).status,403);
   const status=await h.admin.GET(new Request("https://novel.test/api/admin",{headers:{cookie:h.cookie}}));assert.equal((await status.json()).authenticated,true);assert.match(status.headers.get("Cache-Control"),/no-store/);
   const logout=await h.admin.POST(new Request("https://novel.test/api/admin",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({action:"logout"})}));assert.match(logout.headers.get("Set-Cookie"),/Max-Age=0/);
-  h.environment.ADMIN_PASSWORD="";assert.equal((await h.raw.GET(request)).status,503);assert.equal((await h.library()).status,200);
+  h.environment.ADMIN_PASSWORD="ignored-environment-password";assert.equal((await h.raw.GET(new Request(request,{headers:{cookie:h.cookie}}))).status,200);assert.equal((await h.library()).status,200);
  }finally{h.close();}
 });
 
@@ -135,9 +135,9 @@ test("management login rate limits wrong passwords and uses a secure httpOnly co
  const h=await harness();try{
   assert.match(h.cookie,/^__Host-novel-admin=/);
   const login=password=>h.admin.POST(new Request("https://novel.test/api/admin",{method:"POST",headers:{"Content-Type":"application/json","CF-Connecting-IP":"192.0.2.9"},body:JSON.stringify({password})}));
-  const ok=await login(h.environment.ADMIN_PASSWORD);assert.equal(ok.status,200);assert.match(ok.headers.get("Set-Cookie"),/HttpOnly; Secure; SameSite=Strict/);
+  const ok=await login("123456");assert.equal(ok.status,200);assert.match(ok.headers.get("Set-Cookie"),/HttpOnly; Secure; SameSite=Strict/);
   for(let i=0;i<8;i++)assert.equal((await login("wrong")).status,401);
-  assert.equal((await login(h.environment.ADMIN_PASSWORD)).status,429);
+  assert.equal((await login("123456")).status,429);
  }finally{h.close();}
 });
 

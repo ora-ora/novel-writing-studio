@@ -8,7 +8,7 @@ export async function POST(request:Request){
  try{
   const input=await request.json() as {action?:string;password?:string};
   if(input.action==="logout")return privateResponse(Response.json({ok:true},{headers:{"Set-Cookie":logoutCookie()}}));
-  if(!adminConfigured()||!env.DB)return privateResponse(Response.json({error:"请先在 Cloudflare 配置至少 12 位的 ADMIN_PASSWORD，或通过 GitHub Secret 同步。"},{status:503}));
+  if(!adminConfigured()||!env.DB)return privateResponse(Response.json({error:"管理服务暂不可用，请稍后重试。"},{status:503}));
   const bucket=Math.floor(Date.now()/600000),identity=await fingerprint(request.headers.get("CF-Connecting-IP")||"unknown");
   await env.DB.prepare("DELETE FROM admin_attempts WHERE bucket<?").bind(bucket-2).run();
   await env.DB.prepare("INSERT INTO admin_attempts (identity,bucket,attempts) VALUES (?,?,1) ON CONFLICT(identity,bucket) DO UPDATE SET attempts=attempts+1").bind(identity,bucket).run();

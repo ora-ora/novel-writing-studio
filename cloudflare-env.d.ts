@@ -3,6 +3,5 @@ declare namespace Cloudflare {
     DB?: D1Database;
     BUCKET?: R2Bucket;
     DEEPSEEK_API_KEY?: string;
-    ADMIN_PASSWORD?: string;
   }
 }
