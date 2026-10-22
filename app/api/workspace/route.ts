@@ -1,3 +1,5 @@
+import { withdrawPublication } from "../../../lib/publication";
+import { requireAdmin, privateResponse } from "../../../lib/admin-auth";
 import { invalidateReferences } from "../../../lib/longform";
 import { cleanAIChapterTitle } from "../../../lib/chapter-title";
 import { env } from "cloudflare:workers";
@@ -33,7 +35,7 @@ function insertChapter(projectId:string,c:Row,position:number) {
     .bind(String(c.id||crypto.randomUUID()),projectId,position,str(c.title,180),str(c.synopsis,15000),str(c.body,300000),Number(c.outline_revision)||1,c.body_outline_revision==null?null:Number(c.body_outline_revision),now(),str(c.memory,3000),Number(c.continuity_review)||0);
 }
 
-export async function GET(request:Request) {
+async function handleGET(request:Request) {
   const session=workspaceSession(request);
   try {
     const params = new URL(request.url).searchParams;
@@ -63,7 +65,7 @@ export async function GET(request:Request) {
   }catch(error){console.error("workspace read",error);return fail("项目暂时无法读取，请稍后刷新。",503);}
 }
 
-export async function POST(request:Request) {
+async function handlePOST(request:Request) {
   const session=workspaceSession(request);
   try{
     const data=await request.json() as Row;
@@ -93,6 +95,7 @@ export async function POST(request:Request) {
     }
     if(action==="deleteProject"&&id){
       if(!await activeProject(id))return fail("作品不存在",403);
+      await withdrawPublication(db(),id);
       await db().prepare("UPDATE projects SET deleted_at=?,updated_at=? WHERE id=? AND deleted_at IS NULL").bind(now(),now(),id).run();
       return Response.json({ok:true});
     }
@@ -134,6 +137,7 @@ export async function POST(request:Request) {
     }
     if(action==="deleteChapter"&&id){
       const row=await activeChapter(id);if(!row)return fail("章节不存在",403);
+      await withdrawPublication(db(),String(row.project_id),id);
       await db().batch([await snapshot(String(row.project_id),"删除章节前"),db().prepare("UPDATE chapters SET deleted_at=?,updated_at=? WHERE id=? AND deleted_at IS NULL").bind(now(),now(),id)]);
       await invalidateReferences(db(),String(row.project_id),"order",String(row.project_id));
       return Response.json({ok:true});
@@ -255,3 +259,7 @@ export async function POST(request:Request) {
     return fail("未知操作");
   }catch(error){console.error("workspace write",error);return fail("保存失败，请保留当前内容并重试。",503);}
 }
+
+export async function GET(request:Request){const denied=await requireAdmin(request);return denied||privateResponse(await handleGET(request));}
+
+export async function POST(request:Request){const denied=await requireAdmin(request);return denied||privateResponse(await handlePOST(request));}

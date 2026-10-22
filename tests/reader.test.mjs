@@ -15,6 +15,18 @@ const workspace = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const anotherWorkspace = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
 const root = path.resolve(import.meta.dirname, "..");
 
+async function savePublicProfile(h,fields={}){
+ const info=await (await h.publicationInfo()).json();
+ const response=await h.publication({...info.profile,action:"saveProfile",title:"失眠警戒",author:"测试作者",intro:"一声警报，从失眠的夜晚开始。",tags:"悬疑，都市",...fields});
+ assert.equal(response.status,200,JSON.stringify(await response.clone().json()));return response.json();
+}
+async function publishChapters(h,ids=["c0","c1"],syncOrder=false){
+ const response=await h.publication({action:"preview",ids,syncOrder});
+ const preview=await response.json();assert.equal(response.status,200,JSON.stringify(preview));
+ const published=await h.publication({action:"publish",ids,syncOrder,token:preview.token});assert.equal(published.status,200,JSON.stringify(await published.clone().json()));
+ return preview;
+}
+
 // Run the actual route modules against a real SQLite schema, with an offline
 // Workers binding. No preview server, production credentials, or model calls.
 async function harness(modelText, modelStream = false) {
@@ -33,7 +45,7 @@ async function harness(modelText, modelStream = false) {
         async run() { return { meta: { changes: sqlite.prepare(sql).run(...args).changes } }; },
       };
     },
-    async batch(statements) { const results = []; for (const statement of statements) results.push(await statement.run()); return results; },
+    async batch(statements) { sqlite.exec("BEGIN");try { const results = []; for (const statement of statements) results.push(await statement.run()); sqlite.exec("COMMIT");return results; } catch(e) {sqlite.exec("ROLLBACK");throw e;} },
   };
   const insertProject = sqlite.prepare("INSERT INTO projects (id,title,updated_at,workspace_id) VALUES (?,?,?,?)");
   insertProject.run("novel", "测试小说", "2026-10-15", workspace);
@@ -54,7 +66,7 @@ async function harness(modelText, modelStream = false) {
   const prompts = [];
   const context = vm.createContext({
     Request, Response, Headers, URL, TextEncoder, TextDecoder, ReadableStream, AbortController,
-    crypto: globalThis.crypto, setTimeout, clearTimeout, console,
+    atob,btoa,crypto: globalThis.crypto, setTimeout, clearTimeout, console,
     fetch: async (_url, options) => {
       const payload = JSON.parse(options.body);
       const prompt = payload.messages[1].content; prompts.push(prompt);
@@ -67,7 +79,8 @@ async function harness(modelText, modelStream = false) {
     },
   });
   const modules = new Map();
-  const workers = new vm.SyntheticModule(["env"], function () { this.setExport("env", { DB: binding, DEEPSEEK_API_KEY: "offline-hosted-key" }); }, { context });
+  const environment={ DB: binding, DEEPSEEK_API_KEY: "offline-hosted-key", ADMIN_PASSWORD:"offline-admin-password-only" };
+  const workers = new vm.SyntheticModule(["env"], function () { this.setExport("env", environment); }, { context });
   async function load(file) {
     if (modules.has(file)) return modules.get(file);
     const source = await readFile(file, "utf8");
@@ -79,21 +92,160 @@ async function harness(modelText, modelStream = false) {
   const route = await load(path.join(root, "app/api/workspace/route.ts"));
   const generate = await load(path.join(root, "app/api/generate/route.ts"));
   const consistencyRoute = await load(path.join(root, "app/api/consistency/route.ts"));
+  const admin=await load(path.join(root,"app/api/admin/route.ts"));
+  const publicationRoute=await load(path.join(root,"app/api/publication/route.ts"));
+  const publicRoute=await load(path.join(root,"app/api/library/route.ts"));
+  const publicationUtilities=(await load(path.join(root,"lib/publication.ts"))).namespace;
+  const login=await admin.namespace.POST(new Request("https://novel.test/api/admin",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({password:environment.ADMIN_PASSWORD})}));
+  const cookie=login.headers.get("set-cookie").split(";")[0];
+  const identityHeaders=identity=>({cookie:cookie+(identity?`; novel_ws=${identity}`:"")});
   function get(params = {}, identity = workspace) {
-    return route.namespace.GET(new Request(`https://novel.test/api/workspace?${new URLSearchParams({ view: "catalog", ...params })}`, { headers: identity ? { cookie: `novel_ws=${identity}` } : {} }));
+    return route.namespace.GET(new Request(`https://novel.test/api/workspace?${new URLSearchParams({ view: "catalog", ...params })}`, { headers: identityHeaders(identity) }));
   }
   function post(fields, identity = workspace) {
-    return route.namespace.POST(new Request("https://novel.test/api/workspace", { method: "POST", headers: { ...(identity ? { cookie: `novel_ws=${identity}` } : {}), "Content-Type": "application/json" }, body: JSON.stringify(fields) }));
+    return route.namespace.POST(new Request("https://novel.test/api/workspace", { method: "POST", headers: { ...(identityHeaders(identity)), "Content-Type": "application/json" }, body: JSON.stringify(fields) }));
   }
   function ai(fields = {}, identity = workspace) {
-    return generate.namespace.POST(new Request("https://novel.test/api/generate", { method: "POST", headers: { ...(identity ? { cookie: `novel_ws=${identity}` } : {}), "Content-Type": "application/json" }, body: JSON.stringify({ kind: "body", projectId: "novel", selected: { id: "c164" }, chapters: [], endpoint: "https://model.example.test/v1/chat/completions", key: "offline-test-only", model: "offline", ...fields }) }));
+    return generate.namespace.POST(new Request("https://novel.test/api/generate", { method: "POST", headers: { ...(identityHeaders(identity)), "Content-Type": "application/json" }, body: JSON.stringify({ kind: "body", projectId: "novel", selected: { id: "c164" }, chapters: [], endpoint: "https://model.example.test/v1/chat/completions", key: "offline-test-only", model: "offline", ...fields }) }));
   }
   function consistency(fields) {
-    return consistencyRoute.namespace.POST(new Request("https://novel.test/api/consistency", { method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({projectId:"novel",...fields}) }));
+    return consistencyRoute.namespace.POST(new Request("https://novel.test/api/consistency", { method:"POST",headers:{cookie,"Content-Type":"application/json"},body:JSON.stringify({projectId:"novel",...fields}) }));
   }
-  function details(projectId="novel") {return consistencyRoute.namespace.GET(new Request("https://novel.test/api/consistency?"+new URLSearchParams({projectId})));}
-  return { get, post, ai, consistency, details, prompts, database: sqlite, close: () => sqlite.close() };
+  function details(projectId="novel") {return consistencyRoute.namespace.GET(new Request("https://novel.test/api/consistency?"+new URLSearchParams({projectId}),{headers:{cookie}}));}
+  const publication=fields=>publicationRoute.namespace.POST(new Request("https://novel.test/api/publication",{method:"POST",headers:{cookie,"Content-Type":"application/json"},body:JSON.stringify({projectId:"novel",...fields})}));
+  const publicationInfo=()=>publicationRoute.namespace.GET(new Request("https://novel.test/api/publication?projectId=novel",{headers:{cookie}}));
+  const library=params=>publicRoute.namespace.GET(new Request("https://novel.test/api/library?"+new URLSearchParams(params||{})));
+  return { get, post, ai, consistency, details, prompts, publication,publicationInfo,library,environment,cookie,admin:admin.namespace,raw:route.namespace,rawAI:generate.namespace,rawConsistency:consistencyRoute.namespace,rawPublication:publicationRoute.namespace,publicationUtilities,database: sqlite, close: () => sqlite.close() };
 }
+
+test("management auth protects all private APIs, rejects forged cookies and cross-origin writes",async()=>{
+ const h=await harness();try{
+  const request=new Request("https://novel.test/api/workspace");assert.equal((await h.raw.GET(request)).status,401);
+  for(const route of [h.raw,h.rawAI,h.rawConsistency,h.rawPublication])assert.equal((await route.POST(new Request("https://novel.test/api/anything",{method:"POST",headers:{"Content-Type":"application/json"},body:"{}"}))).status,401);
+  assert.equal(h.prompts.length,0);
+  assert.equal((await h.raw.GET(new Request(request,{headers:{cookie:h.cookie+"x"}}))).status,401);
+  assert.equal((await h.raw.POST(new Request(request,{method:"POST",headers:{cookie:h.cookie,Origin:"https://evil.test","Content-Type":"application/json"},body:JSON.stringify({action:"createProject",title:"should not exist"})}))).status,403);
+  const status=await h.admin.GET(new Request("https://novel.test/api/admin",{headers:{cookie:h.cookie}}));assert.equal((await status.json()).authenticated,true);assert.match(status.headers.get("Cache-Control"),/no-store/);
+  const logout=await h.admin.POST(new Request("https://novel.test/api/admin",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({action:"logout"})}));assert.match(logout.headers.get("Set-Cookie"),/Max-Age=0/);
+  h.environment.ADMIN_PASSWORD="";assert.equal((await h.raw.GET(request)).status,503);assert.equal((await h.library()).status,200);
+ }finally{h.close();}
+});
+
+test("management login rate limits wrong passwords and uses a secure httpOnly cookie",async()=>{
+ const h=await harness();try{
+  assert.match(h.cookie,/^__Host-novel-admin=/);
+  const login=password=>h.admin.POST(new Request("https://novel.test/api/admin",{method:"POST",headers:{"Content-Type":"application/json","CF-Connecting-IP":"192.0.2.9"},body:JSON.stringify({password})}));
+  const ok=await login(h.environment.ADMIN_PASSWORD);assert.equal(ok.status,200);assert.match(ok.headers.get("Set-Cookie"),/HttpOnly; Secure; SameSite=Strict/);
+  for(let i=0;i<8;i++)assert.equal((await login("wrong")).status,401);
+  assert.equal((await login(h.environment.ADMIN_PASSWORD)).status,429);
+ }finally{h.close();}
+});
+
+test("drafts remain private until explicit publication, and published snapshots survive draft edits",async()=>{
+ const h=await harness();try{
+  h.database.prepare("UPDATE projects SET summary='PRIVATE_ENDING',story_bible='PRIVATE_BIBLE',book_outline='PRIVATE_OUTLINE' WHERE id='novel'").run();
+  assert.equal((await (await h.library()).json()).total,0);assert.equal((await h.library({view:"book",id:"novel"})).status,404);
+  await savePublicProfile(h);assert.equal((await (await h.library()).json()).total,0);
+  const preview=await publishChapters(h);assert.equal(preview.counts.added,2);
+  const listing=await (await h.library()).json();assert.equal(listing.total,1);assert.equal(listing.books[0].title,"失眠警戒");assert.equal(listing.books[0].chapter_count,2);assert.ok(!JSON.stringify(listing).includes("PRIVATE_"));
+  const publicBook=await (await h.library({view:"book",id:"novel"})).json();assert.equal(publicBook.chapters.length,2);assert.ok(!JSON.stringify(publicBook).includes("SYNOPSIS"));
+  h.database.prepare("UPDATE chapters SET body='NEW_DRAFT_BODY',body_revision=body_revision+1 WHERE id='c0'").run();
+  const unchanged=await (await h.library({view:"chapter",id:"novel",chapterId:"c0"})).json();assert.match(unchanged.chapter.body,/BODY_0/);assert.equal(unchanged.next.id,"c1");assert.equal(unchanged.chapter.number,1);
+  const info=await (await h.publicationInfo()).json();assert.equal(info.chapters.find(c=>c.id==="c0").changed,1);assert.ok(!JSON.stringify(info.chapters).includes("NEW_DRAFT_BODY"));
+  await publishChapters(h,["c0"]);assert.equal((await (await h.library({view:"chapter",id:"novel",chapterId:"c0"})).json()).chapter.body,"NEW_DRAFT_BODY");
+  const event=JSON.parse(h.database.prepare("SELECT payload FROM publication_events WHERE project_id='novel' AND revision=2").get().payload);assert.match(event.beforeChapters[0].body,/BODY_0/);assert.equal(event.afterChapters[0].body,"NEW_DRAFT_BODY");
+ }finally{h.close();}
+});
+
+test("publication rejects stale previews, missing chapters, duplicate selection, and empty bodies",async()=>{
+ const h=await harness();try{
+  await savePublicProfile(h);const preview=await (await h.publication({action:"preview",ids:["c0"]})).json();
+  h.database.prepare("UPDATE chapters SET body='changed' WHERE id='c0'").run();assert.equal((await h.publication({action:"publish",ids:["c0"],token:preview.token})).status,409);
+  assert.equal((await h.publication({action:"preview",ids:[]})).status,400);
+  for(const ids of [["removed"],["foreign"],["c0","c0"],Array.from({length:51},(_,i)=>"c"+i)])assert.equal((await h.publication({action:"preview",ids})).status,400);
+  h.database.prepare("UPDATE chapters SET body='   ' WHERE id='c0'").run();assert.equal((await h.publication({action:"preview",ids:["c0"]})).status,400);
+  assert.equal((await (await h.library()).json()).total,0);
+ }finally{h.close();}
+});
+
+test("chapter unpublication updates navigation and invalidates cached availability; withdrawing hides every public route",async()=>{
+ const h=await harness();try{
+  await savePublicProfile(h);await publishChapters(h,["c0","c1","c2"]);
+  const before=await (await h.library({view:"availability",id:"novel",chapterId:"c2"})).json();
+  assert.equal((await h.publication({action:"unpublishChapter",chapterId:"c1"})).status,200);
+  assert.equal((await h.library({view:"chapter",id:"novel",chapterId:"c1"})).status,404);assert.equal((await h.library({view:"availability",id:"novel",chapterId:"c1"})).status,404);
+  const next=await (await h.library({view:"chapter",id:"novel",chapterId:"c0"})).json();assert.equal(next.next.id,"c2");
+  const second=await (await h.library({view:"chapter",id:"novel",chapterId:"c2"})).json();assert.equal(second.chapter.number,2);assert.ok(second.book.revision>before.bookRevision);
+  await h.publication({action:"withdraw"});assert.equal((await (await h.library()).json()).total,0);
+  for(const view of ["book","chapter","availability","cover"])assert.equal((await h.library({view,id:"novel",chapterId:"c0"})).status,404);
+  assert.match(h.database.prepare("SELECT body FROM published_chapters WHERE chapter_id='c0'").get().body,/BODY_0/);
+  await publishChapters(h,[]);assert.equal((await h.library({view:"book",id:"novel"})).status,200);
+ }finally{h.close();}
+});
+
+test("publication is atomic when a chapter write fails",async()=>{
+ const h=await harness();try{
+  await savePublicProfile(h);const preview=await (await h.publication({action:"preview",ids:["c0","c1"]})).json();
+  h.database.exec("CREATE TRIGGER fail_publish BEFORE INSERT ON published_chapters WHEN NEW.chapter_id='c1' BEGIN SELECT RAISE(ABORT,'offline write failure'); END;");
+  assert.equal((await h.publication({action:"publish",ids:["c0","c1"],token:preview.token})).status,400);
+  for(const table of ["published_books","published_chapters","publication_events"])assert.equal(h.database.prepare("SELECT COUNT(*) AS n FROM "+table).get().n,0);
+ }finally{h.close();}
+});
+
+test("publication previews expire when public metadata or the catalog changes",async()=>{
+ const h=await harness();try{
+  await savePublicProfile(h);let preview=await (await h.publication({action:"preview",ids:["c0","c1"]})).json();
+  await savePublicProfile(h,{intro:"调整后的公开介绍"});assert.equal((await h.publication({action:"publish",ids:["c0","c1"],token:preview.token})).status,409);
+  preview=await (await h.publication({action:"preview",ids:["c0","c1"]})).json();h.database.prepare("UPDATE chapters SET position=-1 WHERE id='c1'").run();
+  assert.equal((await h.publication({action:"publish",ids:["c0","c1"],token:preview.token})).status,409);
+ }finally{h.close();}
+});
+
+test("soft deletion withdraws published content while outline replacement preserves independent public snapshots",async()=>{
+ const h=await harness();try{
+  await savePublicProfile(h);await publishChapters(h,["c0","c1"]);
+  assert.equal((await h.post({action:"deleteChapter",id:"c0"})).status,200);assert.equal((await h.library({view:"chapter",id:"novel",chapterId:"c0"})).status,404);assert.ok(h.database.prepare("SELECT body FROM chapters WHERE id='c0'").get().body);
+  assert.equal((await h.post({action:"replaceOutline",projectId:"novel",chapters:[{title:"新大纲",synopsis:"新的蓝图"}]})).status,200);assert.equal((await h.library({view:"chapter",id:"novel",chapterId:"c1"})).status,200);
+  assert.equal((await h.post({action:"deleteProject",id:"novel"})).status,200);assert.equal((await h.library({view:"book",id:"novel"})).status,404);assert.equal((await (await h.library()).json()).total,0);
+ }finally{h.close();}
+});
+
+test("publication preserves public order unless explicitly synchronized and supports 50-chapter batches",async()=>{
+ const h=await harness();try{
+  await savePublicProfile(h);await publishChapters(h,["c0","c2"]);
+  h.database.prepare("UPDATE chapters SET position=-1 WHERE id='c2'").run();await publishChapters(h,["c1"]);
+  assert.deepEqual((await (await h.library({view:"book",id:"novel"})).json()).chapters.map(c=>c.id),["c0","c1","c2"]);
+  await publishChapters(h,[],true);assert.deepEqual((await (await h.library({view:"book",id:"novel"})).json()).chapters.map(c=>c.id),["c2","c0","c1"]);
+  await publishChapters(h,Array.from({length:50},(_,i)=>"c"+i));assert.equal((await (await h.library({view:"book",id:"novel"})).json()).chapters.length,50);
+ }finally{h.close();}
+});
+
+test("public search handles SQL wildcards and filters published tags and status only",async()=>{
+ const h=await harness();try{
+  await savePublicProfile(h,{title:"100% 警报_夜",status:"completed"});await publishChapters(h,["c0"]);
+  for(const params of [{q:"100%"},{q:"作者"},{tag:"悬疑"},{status:"completed"},{page:"1.5"}]){const response=await h.library(params);assert.equal(response.status,200);assert.equal((await response.json()).total,1);}
+  assert.equal((await (await h.library({q:"%_"})).json()).total,0);assert.equal((await (await h.library({tag:"悬"})).json()).total,0);assert.equal((await (await h.library({status:"ongoing"})).json()).total,0);
+ }finally{h.close();}
+});
+
+test("cover publication validates raster types and keeps private covers unavailable before publication",async()=>{
+ const h=await harness();try{
+  assert.equal(h.publicationUtilities.validateCover("data:image/svg+xml;base64,"+btoa("<svg/>")),false);assert.equal(h.publicationUtilities.validateCover("data:image/png;base64,"+btoa("not png")),false);
+  const cover="data:image/jpeg;base64,"+btoa("\xff\xd8\xfftesting");assert.equal(h.publicationUtilities.validateCover(cover),true);
+  await savePublicProfile(h,{cover});assert.equal((await h.library({view:"cover",id:"novel"})).status,404);
+  await publishChapters(h,["c0"]);const response=await h.library({view:"cover",id:"novel"});assert.equal(response.status,200);assert.equal(response.headers.get("Content-Type"),"image/jpeg");assert.match(response.headers.get("Cache-Control"),/no-store/);
+ }finally{h.close();}
+});
+
+test("AI public introduction excludes private bible, full outline, and later chapter secrets",async()=>{
+ const h=await harness();try{
+  await h.ai({kind:"publicIntro",title:"失眠",summary:"SECRET_SUMMARY",story_bible:"SECRET_BIBLE",book_outline:"SECRET_OUTLINE"});assert.ok(h.prompts[0].includes("SYNOPSIS_0"));for(const text of ["SECRET_SUMMARY","SECRET_BIBLE","SECRET_OUTLINE","SYNOPSIS_164"])assert.ok(!h.prompts[0].includes(text));
+ }finally{h.close();}
+});
+
+test("public order insertion keeps existing chapter order",async()=>{
+ const h=await harness();try{assert.deepEqual([...h.publicationUtilities.publicationOrder(["a","c"],["a","b","c"],["b"],false)],["a","b","c"]);}finally{h.close();}
+});
 
 test("shared directory is lightweight, merges former workspaces, and excludes deleted data", async () => {
   const h = await harness();
@@ -176,7 +328,7 @@ test("prefetch windows cover book edges and body availability uses catalog lengt
   assert.equal(hasBody({ body: "", body_length: 0 }), false);
 });
 
-test("different old cookies and an incognito request read the same works without establishing a session", async () => {
+test("authorized managers share works across former browser workspaces", async () => {
   const h = await harness();
   try {
     const first = await (await h.get({}, workspace)).json();
@@ -206,7 +358,7 @@ test("sharing migration preserves bodies, history, drafts, and deletion markers"
   } finally { h.close(); }
 });
 
-test("a new browser can create, edit, and soft-delete shared data without a cookie", async () => {
+test("authorized manager can create, edit, and soft-delete shared data without a legacy workspace cookie", async () => {
   const h = await harness();
   try {
     const created = await h.post({ action: "createProject", title: "共享新作品" }, null);
@@ -237,7 +389,7 @@ test("old snapshots remain restorable from another browser without restoring bro
   } finally { h.close(); }
 });
 
-test("AI can use a shared work without cookies and preserves the existing global daily ceiling", async () => {
+test("authorized AI requests preserve the existing global daily ceiling", async () => {
   const h = await harness();
   try {
     assert.equal((await h.ai({ projectId: "private", selected: { id: "foreign" } }, null)).status, 200);

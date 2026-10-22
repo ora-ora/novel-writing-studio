@@ -1,3 +1,4 @@
+import { requireAdmin, privateResponse } from "../../../lib/admin-auth";
 import { collectContext, contextBudget, fingerprint, parseJSON, saveReferenceRun, Reference } from "../../../lib/longform";
 import { cleanAIChapterTitle } from "../../../lib/chapter-title";
 import { mergeCreativeStyle } from "../../../lib/creative-style";
@@ -24,7 +25,7 @@ function parseChapters(text:string) {
   if (!Array.isArray(value) || value.length < 1 || value.length > 100) throw new Error("模型返回的章节数量不正确");
   return value.map((item:Record<string,unknown>)=>({title:cleanAIChapterTitle(item.title),synopsis:String(item.synopsis || "").slice(0,15000)}));
 }
-export async function POST(request:Request) {
+async function handlePOST(request:Request) {
   try {
     const input = await request.json() as {kind:string; endpoint:string; key:string; model:string; title:string; summary:string; story_bible:string; book_outline?:string; genre:string; style:string; chapters:Chapter[]; selected?:Chapter; instruction?:string; count?:number; temperature?:number; field?:string; operation?:string; stream?:boolean; projectId?:string; selection?:string; afterChapterId?:string; cursor?:number; fieldSelection?:string; draft?:string; runId?:string; contextWindow?:number; include?:string[]; exclude?:string[]};
     const defaultEndpoint = "https://api.deepseek.com/chat/completions";
@@ -139,6 +140,8 @@ export async function POST(request:Request) {
       prompt=`${context}\n本章：${input.selected.title}。概述：${input.selected.synopsis}\n请对以下选中片段进行修订：\n${input.selection}\n任务：${goals[operation]}。补充要求：${instruction||"无"}\n只输出替换片段，不要解释。`;
     } else if (kind === "memory" && input.selected) {
       prompt=`将下列章节正文整理为供后续章节使用的简短事实记忆（人物状态、时间、地点、已揭示信息、未回收伏笔），最多500字，不要编造：\n${String(input.selected.body||"").slice(0,30000)}`;
+    } else if (kind === "publicIntro") {
+      prompt=`请为小说「${String(input.title||"").slice(0,120)}」撰写150至300字对外简介。创作风格：${String(input.style||"").slice(0,2000)}。仅可参考以下开篇章纲：${chapters.slice(0,3).map(c=>c.title+"："+c.synopsis.slice(0,1200)).join("\n")}\n吸引读者并保留悬念，不透露结局、人物隐藏身份、伏笔答案或未公开关键转折。不补充未提供的事实。只输出简介正文。`;
     } else if (kind === "test") prompt = "只回复：连接成功";
     else return error("未知生成类型");
     if(json)prompt += '\n章节 title 只写标题本身，不包含“第几章”等章序前缀；章序由系统按插入、追加或排序后的实际位置显示。示例：title 为“午夜警报”，不要写“第十二章 午夜警报”。';
@@ -241,3 +244,5 @@ export async function POST(request:Request) {
     return error(e instanceof Error ? e.message : "生成失败，请稍后重试",502);
   }
 }
+
+export async function POST(request:Request){const denied=await requireAdmin(request);return denied||privateResponse(await handlePOST(request));}

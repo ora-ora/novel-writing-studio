@@ -1,3 +1,4 @@
+import { requireAdmin, privateResponse } from "../../../lib/admin-auth";
 import { env } from "cloudflare:workers";
 import { collectContext, fingerprint, invalidateReferences, orderContext, parseJSON, projectContextVersion, Reference, SettingEntry } from "../../../lib/longform";
 export const runtime="edge";
@@ -8,7 +9,7 @@ const fail=(error:string,status=400)=>Response.json({error},{status});
 const database=()=>{if(!env.DB)throw new Error("数据库不可用");return env.DB;};
 async function project(id:string){return database().prepare("SELECT * FROM projects WHERE id=? AND deleted_at IS NULL").bind(id).first<Row>();}
 async function chapter(projectId:string,id:string){return database().prepare("SELECT * FROM chapters WHERE id=? AND project_id=? AND deleted_at IS NULL").bind(id,projectId).first<Row>();}
-export async function GET(request:Request){
+async function handleGET(request:Request){
  try{
   const projectId=new URL(request.url).searchParams.get("projectId")||"";
   if(!await project(projectId))return fail("作品不存在",404);
@@ -36,7 +37,7 @@ export async function GET(request:Request){
   return Response.json({entries:entries.results.map(e=>({...e,...(e.reveal_chapter_id?{reveal_position:order.includes(String(e.reveal_chapter_id))?order.indexOf(String(e.reveal_chapter_id)):e.reveal_position}:{})})),memories:memories.results,jobs:jobs.results,runs:runs.results.map(r=>({...r,snapshot:JSON.stringify({...parseJSON<Row>(r.snapshot,{}),prompt:undefined}),refs:JSON.stringify(parseJSON<Reference[]>(r.refs,[]).map(ref=>({...ref,content:ref.content.length>2000?ref.content.slice(0,2000)+"\n（引用摘录；完整快照已存入数据库）":ref.content})))})),checks:checks.results});
  }catch(e){return fail(e instanceof Error?e.message:"读取失败",503);}
 }
-export async function POST(request:Request){
+async function handlePOST(request:Request){
  try{
   const data=await request.json() as Row,projectId=cut(data.projectId,100),action=cut(data.action,40),d=database();
   if(!await project(projectId))return fail("作品不存在",404);
@@ -202,3 +203,7 @@ export async function POST(request:Request){
   return fail("未知操作");
  }catch(e){return fail(e instanceof Error?e.message:"操作失败",500);}
 }
+
+export async function GET(request:Request){const denied=await requireAdmin(request);return denied||privateResponse(await handleGET(request));}
+
+export async function POST(request:Request){const denied=await requireAdmin(request);return denied||privateResponse(await handlePOST(request));}

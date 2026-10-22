@@ -1,1 +1,1 @@
-export { default } from "./Studio";
+export { default } from "./ReadingLibrary";

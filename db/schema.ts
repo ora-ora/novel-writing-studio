@@ -114,3 +114,29 @@ export const extractionJobs=sqliteTable("extraction_jobs",{
  error:text("error").notNull().default(""),leaseOwner:text("lease_owner").notNull().default(""),leaseUntil:integer("lease_until").notNull().default(0),
  updatedAt:text("updated_at").notNull()
 });
+
+export const adminAttempts=sqliteTable("admin_attempts",{
+ identity:text("identity").notNull(),bucket:integer("bucket").notNull(),attempts:integer("attempts").notNull().default(0)
+},table=>[primaryKey({columns:[table.identity,table.bucket]})]);
+export const publicationProfiles=sqliteTable("publication_profiles",{
+ projectId:text("project_id").primaryKey().references(()=>projects.id),title:text("title").notNull().default(""),
+ author:text("author").notNull().default(""),intro:text("intro").notNull().default(""),tags:text("tags").notNull().default(""),
+ status:text("status").notNull().default("ongoing"),cover:text("cover").notNull().default(""),revision:integer("revision").notNull().default(1),
+ updatedAt:text("updated_at").notNull()
+});
+export const publishedBooks=sqliteTable("published_books",{
+ projectId:text("project_id").primaryKey().references(()=>projects.id),title:text("title").notNull(),author:text("author").notNull(),
+ intro:text("intro").notNull(),tags:text("tags").notNull().default(""),status:text("status").notNull().default("ongoing"),
+ cover:text("cover").notNull().default(""),visible:integer("visible").notNull().default(1),revision:integer("revision").notNull().default(1),
+ publishedAt:text("published_at").notNull(),updatedAt:text("updated_at").notNull()
+});
+export const publishedChapters=sqliteTable("published_chapters",{
+ projectId:text("project_id").notNull().references(()=>projects.id),chapterId:text("chapter_id").notNull(),
+ title:text("title").notNull(),body:text("body").notNull(),position:integer("position").notNull(),
+ sourceHash:text("source_hash").notNull(),revision:integer("revision").notNull().default(1),visible:integer("visible").notNull().default(1),
+ publishedAt:text("published_at").notNull(),updatedAt:text("updated_at").notNull()
+},table=>[primaryKey({columns:[table.projectId,table.chapterId]}),index("idx_published_order").on(table.projectId,table.visible,table.position)]);
+export const publicationEvents=sqliteTable("publication_events",{
+ id:text("id").primaryKey(),projectId:text("project_id").notNull().references(()=>projects.id),
+ revision:integer("revision").notNull(),event:text("event").notNull(),payload:text("payload").notNull(),createdAt:text("created_at").notNull()
+},table=>[index("idx_publication_history").on(table.projectId,table.createdAt)]);
