@@ -1,6 +1,6 @@
 import { requireAdmin, privateResponse } from "../../../lib/admin-auth";
 import { env } from "cloudflare:workers";
-import { collectContext, fingerprint, invalidateReferences, orderContext, parseJSON, projectContextVersion, Reference, SettingEntry } from "../../../lib/longform";
+import { collectContext,backfillReferenceIndex, fingerprint, invalidateReferences, orderContext, parseJSON, projectContextVersion, Reference, SettingEntry } from "../../../lib/longform";
 export const runtime="edge";
 type Row=Record<string,unknown>;
 const cut=(v:unknown,n=12000)=>String(v??"").slice(0,n);
@@ -20,11 +20,12 @@ async function handleGET(request:Request){
    return check?Response.json(check):fail("检查不存在",404);
   }
   if(new URL(request.url).searchParams.get("view")==="progress"){
-   const [jobs,memories]=await Promise.all([
+   const [jobs,memories,checks]=await Promise.all([
     d.prepare("SELECT * FROM extraction_jobs WHERE project_id=? ORDER BY updated_at DESC LIMIT 10").bind(projectId).all(),
-    d.prepare("SELECT m.chapter_id,m.body_revision,c.body_revision AS current_revision FROM chapter_memories m JOIN chapters c ON c.id=m.chapter_id WHERE m.project_id=? AND c.deleted_at IS NULL").bind(projectId).all()
+    d.prepare("SELECT m.chapter_id,m.body_revision,c.body_revision AS current_revision FROM chapter_memories m JOIN chapters c ON c.id=m.chapter_id WHERE m.project_id=? AND c.deleted_at IS NULL").bind(projectId).all(),
+    d.prepare("SELECT k.chapter_id,k.stale,k.draft_hash FROM consistency_checks k WHERE k.project_id=? AND NOT EXISTS (SELECT 1 FROM consistency_checks newer WHERE newer.project_id=k.project_id AND newer.chapter_id=k.chapter_id AND (newer.created_at>k.created_at OR (newer.created_at=k.created_at AND newer.id>k.id)))").bind(projectId).all()
    ]);
-   return Response.json({jobs:jobs.results,memories:memories.results});
+   return Response.json({jobs:jobs.results,memories:memories.results,checks:checks.results});
   }
   const [entries,memories,jobs,runs,checks]=await Promise.all([
    d.prepare("SELECT * FROM setting_entries WHERE project_id=? ORDER BY updated_at DESC").bind(projectId).all(),
@@ -41,6 +42,7 @@ async function handlePOST(request:Request){
  try{
   const data=await request.json() as Row,projectId=cut(data.projectId,100),action=cut(data.action,40),d=database();
   if(!await project(projectId))return fail("作品不存在",404);
+  if(action==="indexReferences"){return Response.json(await backfillReferenceIndex(d,projectId,40));}
   if(action==="references"){
    const context=await collectContext(d,projectId,data.chapterId?cut(data.chapterId,100):undefined,"preview",cut(data.query),data.contextWindow,Array.isArray(data.include)?data.include.map(String):[],Array.isArray(data.exclude)?data.exclude.map(String):[]);
    return Response.json(context);
@@ -56,9 +58,16 @@ async function handlePOST(request:Request){
    const revealIndex=data.reveal_position==null||data.reveal_position===""?null:Math.max(0,Number(data.reveal_position)||0);
    const revealTarget=revealIndex===null?null:await d.prepare("SELECT id,position FROM chapters WHERE project_id=? AND deleted_at IS NULL ORDER BY position,id LIMIT 1 OFFSET ?").bind(projectId,revealIndex).first<{id:string;position:number}>();
    const reveal=revealTarget?.position??revealIndex;
-   const payload={id,project_id:projectId,kind,name,content,status,aliases,hard:data.hard?1:0,reveal_position:reveal,reveal_chapter_id:revealTarget?.id||null,version,updated_at:now()};
+   const fromId=data.effective_from_chapter_id===undefined?old?.effective_from_chapter_id||null:cut(data.effective_from_chapter_id,100)||null;
+   const untilId=data.effective_until_chapter_id===undefined?old?.effective_until_chapter_id||null:cut(data.effective_until_chapter_id,100)||null;
+   const from=fromId?await chapter(projectId,fromId):null,until=untilId?await chapter(projectId,untilId):null;
+   if(fromId&&!from||untilId&&!until||from&&until&&Number(from.position)>Number(until.position))return fail("适用章范围无效，请选择同一作品的正确章序");
+   const factState=(data.fact_state??old?.fact_state)==="plan"?"plan":"fact";
+   const stageRaw=String(data.foreshadow_stage??old?.foreshadow_stage??"unspecified"),stage=kind==="foreshadow"&&["planned","open","developed","resolved"].includes(stageRaw)?stageRaw:"unspecified";
+   if(kind==="foreshadow"&&["developed","resolved"].includes(stage)&&!fromId)return fail("推进或回收状态须绑定开始生效的章节");
+   const payload={id,project_id:projectId,kind,name,content,status,aliases,hard:data.hard?1:0,reveal_position:reveal,reveal_chapter_id:revealTarget?.id||null,effective_from_chapter_id:fromId,effective_until_chapter_id:untilId,fact_state:factState,foreshadow_stage:stage,version,updated_at:now()};
    await d.batch([
-    d.prepare("INSERT INTO setting_entries (id,project_id,kind,name,aliases,content,status,hard,reveal_position,reveal_chapter_id,version,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET kind=excluded.kind,name=excluded.name,aliases=excluded.aliases,content=excluded.content,status=excluded.status,hard=excluded.hard,reveal_position=excluded.reveal_position,reveal_chapter_id=excluded.reveal_chapter_id,version=excluded.version,updated_at=excluded.updated_at").bind(id,projectId,kind,name,aliases,content,status,payload.hard,reveal,revealTarget?.id||null,version,payload.updated_at),
+    d.prepare("INSERT INTO setting_entries (id,project_id,kind,name,aliases,content,status,hard,reveal_position,reveal_chapter_id,effective_from_chapter_id,effective_until_chapter_id,fact_state,foreshadow_stage,version,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET kind=excluded.kind,name=excluded.name,aliases=excluded.aliases,content=excluded.content,status=excluded.status,hard=excluded.hard,reveal_position=excluded.reveal_position,reveal_chapter_id=excluded.reveal_chapter_id,effective_from_chapter_id=excluded.effective_from_chapter_id,effective_until_chapter_id=excluded.effective_until_chapter_id,fact_state=excluded.fact_state,foreshadow_stage=excluded.foreshadow_stage,version=excluded.version,updated_at=excluded.updated_at").bind(id,projectId,kind,name,aliases,content,status,payload.hard,reveal,revealTarget?.id||null,fromId,untilId,factState,stage,version,payload.updated_at),
     d.prepare("INSERT INTO setting_versions (entry_id,version,payload,created_at) VALUES (?,?,?,?)").bind(id,version,JSON.stringify({...old,...payload}),now())
    ]);
    await invalidateReferences(d,projectId,"setting",id);
@@ -71,18 +80,23 @@ async function handlePOST(request:Request){
    const selected=rows.filter(r=>ids.includes(r.id)&&r.status==="candidate");
    const existing=rows.filter(r=>r.status==="confirmed");
    const names=new Set<string>();
+   const positions=new Map((await d.prepare("SELECT id,position FROM chapters WHERE project_id=? AND deleted_at IS NULL").bind(projectId).all<{id:string;position:number}>()).results.map(c=>[c.id,c.position]));
+   function overlap(a:SettingEntry,b:SettingEntry){
+    const interval=(e:SettingEntry)=>[e.effective_from_chapter_id?positions.get(e.effective_from_chapter_id)??-Infinity:-Infinity,e.effective_until_chapter_id?positions.get(e.effective_until_chapter_id)??Infinity:Infinity];
+    const [af,au]=interval(a),[bf,bu]=interval(b);return af<=bu&&bf<=au;
+   }
    for(const r of selected){
     if(!r.evidence)return fail("无来源候选请先手动复核");
     if(r.source_chapter_id){
      const source=await chapter(projectId,r.source_chapter_id);
-     if(!source||Number(source.body_revision)!==r.source_revision)return fail("候选来源正文已变化，请重新提取",409);
+     if(!source||Number(source.body_revision)!==r.source_revision||!String(source.body).includes(r.evidence)||r.evidence_start!=null&&r.evidence_end!=null&&String(source.body).slice(r.evidence_start,r.evidence_end)!==r.evidence)return fail("候选来源正文已变化，请重新提取",409);
     }else{const source=await project(projectId);if(!String(source?.story_bible||"").includes(r.evidence))return fail("来源故事资料已变化，请重新整理",409);}
     const key=r.kind+":"+r.name;
-    if(names.has(key)||existing.some(e=>e.kind===r.kind&&e.name===r.name&&e.content!==r.content))return fail("存在同名或冲突候选，请逐条合并到正式设定",409);
+    if(names.has(key)||existing.some(e=>e.kind===r.kind&&e.name===r.name&&e.content!==r.content&&overlap(e,r)))return fail("存在同名或冲突候选，请逐条合并到正式设定",409);
     names.add(key);
    }
    for(const r of selected){
-    if(existing.some(e=>e.kind===r.kind&&e.name===r.name&&e.content===r.content)){await d.prepare("UPDATE setting_entries SET status='ignored' WHERE id=?").bind(r.id).run();continue;}
+    if(existing.some(e=>e.kind===r.kind&&e.name===r.name&&e.content===r.content&&overlap(e,r))){await d.prepare("UPDATE setting_entries SET status='ignored' WHERE id=?").bind(r.id).run();continue;}
     const target=r.reveal_chapter_id?{id:r.reveal_chapter_id}:r.reveal_position===null?null:await d.prepare("SELECT id FROM chapters WHERE project_id=? AND deleted_at IS NULL ORDER BY position,id LIMIT 1 OFFSET ?").bind(projectId,r.reveal_position).first<{id:string}>();
     await d.batch([d.prepare("UPDATE setting_entries SET status='confirmed',version=version+1,reveal_chapter_id=?,updated_at=? WHERE id=? AND status='candidate'").bind(target?.id||null,now(),r.id),d.prepare("INSERT OR IGNORE INTO setting_versions (entry_id,version,payload,created_at) VALUES (?,?,?,?)").bind(r.id,r.version+1,JSON.stringify({...r,reveal_chapter_id:target?.id||null,status:"confirmed",version:r.version+1}),now())]);
    }
@@ -96,7 +110,7 @@ async function handlePOST(request:Request){
    if(!Array.isArray(result.candidates))return fail("模型未返回有效设定候选");
    const existing=(await d.prepare("SELECT name,kind,content FROM setting_entries WHERE project_id=? AND status<>'ignored'").bind(projectId).all<Row>()).results;
    const incoming=(result.candidates as Row[]).slice(0,50).filter(e=>["character","world","timeline","foreshadow"].includes(String(e.kind))&&cut(e.name,120).trim()&&cut(e.content).trim()&&cut(e.evidence,1000).trim()&&text.includes(cut(e.evidence,1000))&&!existing.some(old=>old.name===e.name&&old.kind===e.kind&&old.content===e.content));
-   if(incoming.length)await d.batch(incoming.map(e=>d.prepare("INSERT INTO setting_entries (id,project_id,kind,name,aliases,content,status,hard,reveal_position,evidence,updated_at) VALUES (?,?,?,?,?,?,'candidate',?,?,?,?)").bind(crypto.randomUUID(),projectId,cut(e.kind,30),cut(e.name,120),JSON.stringify(Array.isArray(e.aliases)?e.aliases.map(x=>cut(x,80)).slice(0,30):[]),cut(e.content),e.hard?1:0,e.reveal_position==null?null:Math.max(0,Number(e.reveal_position)||0),cut(e.evidence,1000),now())));
+   if(incoming.length)await d.batch(incoming.map(e=>d.prepare("INSERT INTO setting_entries (id,project_id,kind,name,aliases,content,status,hard,reveal_position,evidence,evidence_start,evidence_end,fact_state,updated_at) VALUES (?,?,?,?,?,?,'candidate',?,?,?,?,?,?,?)").bind(crypto.randomUUID(),projectId,cut(e.kind,30),cut(e.name,120),JSON.stringify(Array.isArray(e.aliases)?e.aliases.map(x=>cut(x,80)).slice(0,30):[]),cut(e.content),e.hard?1:0,e.reveal_position==null?null:Math.max(0,Number(e.reveal_position)||0),cut(e.evidence,1000),text.indexOf(cut(e.evidence,1000)),text.indexOf(cut(e.evidence,1000))+cut(e.evidence,1000).length,e.fact_state==="plan"?"plan":"fact",now())));
    return Response.json({ok:true,count:incoming.length});
   }
   if(action==="saveExtraction"){
@@ -115,7 +129,7 @@ async function handlePOST(request:Request){
    await d.batch([
     d.prepare("INSERT INTO chapter_memories (chapter_id,project_id,body_revision,summary,facts,candidates,updated_at) VALUES (?,?,?,?,?,?,?) ON CONFLICT(chapter_id) DO UPDATE SET body_revision=excluded.body_revision,summary=excluded.summary,facts=excluded.facts,candidates=excluded.candidates,updated_at=excluded.updated_at").bind(id,projectId,c.body_revision,summary,facts,JSON.stringify(valid),now()),
     d.prepare("UPDATE chapters SET memory=?,memory_revision=body_revision,updated_at=? WHERE id=? AND body_revision=?").bind(summary+"\n"+facts,now(),id,c.body_revision),
-    ...(old.length?[]:valid.map(e=>d.prepare("INSERT INTO setting_entries (id,project_id,kind,name,aliases,content,status,hard,reveal_position,source_chapter_id,source_revision,evidence,version,updated_at) VALUES (?,?,?,?,?,?,'candidate',?,?,?,?,?,1,?)").bind(crypto.randomUUID(),projectId,String(e.kind),cut(e.name,120),JSON.stringify((Array.isArray(e.aliases)?e.aliases:[]).map(x=>cut(x,80)).slice(0,30)),cut(e.content),e.hard?1:0,Number(c.position),id,c.body_revision,cut(e.evidence,1000),now())))
+    ...(old.length?[]:valid.map(e=>d.prepare("INSERT INTO setting_entries (id,project_id,kind,name,aliases,content,status,hard,reveal_position,source_chapter_id,source_revision,evidence,effective_from_chapter_id,foreshadow_stage,evidence_start,evidence_end,version,updated_at) VALUES (?,?,?,?,?,?,'candidate',?,?,?,?,?,?,?,?,?,1,?)").bind(crypto.randomUUID(),projectId,String(e.kind),cut(e.name,120),JSON.stringify((Array.isArray(e.aliases)?e.aliases:[]).map(x=>cut(x,80)).slice(0,30)),cut(e.content),e.hard?1:0,Number(c.position),id,c.body_revision,cut(e.evidence,1000),id,e.kind==="foreshadow"&&["planned","open","developed","resolved"].includes(String(e.foreshadow_stage))?String(e.foreshadow_stage):"unspecified",String(c.body).indexOf(cut(e.evidence,1000)),String(c.body).indexOf(cut(e.evidence,1000))+cut(e.evidence,1000).length,now())))
    ]);
    await d.prepare("UPDATE setting_entries SET reveal_chapter_id=source_chapter_id WHERE project_id=? AND source_chapter_id=? AND reveal_chapter_id IS NULL").bind(projectId,id).run();
    await invalidateReferences(d,projectId,"memory",id);
@@ -145,6 +159,10 @@ async function handlePOST(request:Request){
    if(!c||Number(c.body_revision)!==Number(data.bodyRevision))return fail("章节已变化",409);
    const job=await d.prepare("SELECT * FROM extraction_jobs WHERE id=? AND project_id=?").bind(cut(data.id,100),projectId).first<Row>();
    if(!job||job.lease_owner!==data.owner||Number(job.lease_until)<Date.now())return fail("任务会话已失效",409);
+   if(job.kind==="scan"){
+    const check=await d.prepare("SELECT stale,draft_hash FROM consistency_checks WHERE project_id=? AND chapter_id=? ORDER BY created_at DESC,id DESC LIMIT 1").bind(projectId,c.id).first<{stale:number;draft_hash:string}>();
+    if(!check||check.stale||check.draft_hash!==await fingerprint(String(c.body)))return fail("一致性依据已变化，请重新扫描本章",409);
+   }
    const completed=parseJSON<Record<string,number>>(job.completed,{});completed[String(c.id)]=Number(c.body_revision);
    await d.prepare("UPDATE extraction_jobs SET completed=?,updated_at=? WHERE id=?").bind(JSON.stringify(completed),now(),job.id).run();return Response.json({ok:true});
   }
@@ -168,7 +186,7 @@ async function handlePOST(request:Request){
    for(const ref of parseJSON<Reference[]>(run.refs,[])){
     if(ref.type==="order"){
      const rows=(await d.prepare("SELECT id FROM chapters WHERE project_id=? AND deleted_at IS NULL ORDER BY position,id").bind(projectId).all<{id:string}>()).results;
-     if(await fingerprint(orderContext(rows.map(c=>c.id),String(run.chapter_id||""),parseJSON<{revealIds?:string[]}>(ref.content,{}).revealIds||[]))!==ref.version)stale=true;
+     if(await fingerprint(orderContext(rows.map(c=>c.id),String(run.chapter_id||""),parseJSON<{revealIds?:string[];overviewIds?:string[]}>(ref.content,{}).revealIds||[],parseJSON<{overviewIds?:string[]}>(ref.content,{}).overviewIds||[]))!==ref.version)stale=true;
     }
     if(ref.id===run.chapter_id&&ref.type==="body")continue; // Adopting replaces this baseline.
     if(ref.id===run.chapter_id&&ref.type==="outline"&&run.kind==="rewrite")continue;

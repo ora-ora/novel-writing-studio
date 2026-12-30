@@ -70,7 +70,8 @@ async function harness(modelText, modelStream = false) {
     fetch: async (_url, options) => {
       const payload = JSON.parse(options.body);
       const prompt = payload.messages[1].content; prompts.push(prompt);
-      const modelContent = typeof modelText === "function" ? modelText(prompt) : modelText;
+      const modelContent = typeof modelText === "function" ? modelText(prompt,options) : modelText;
+      if(modelContent instanceof Response)return modelContent;
       if (modelStream) {
         const content = modelContent ?? "离线测试稿";
         return new Response(content.match(/.{1,12}/gs).map(delta => "data: " + JSON.stringify({ choices: [{ delta: { content: delta } }] }) + "\n\n").join("") + "data: [DONE]\n\n", { headers: { "Content-Type": "text/event-stream" } });
@@ -97,6 +98,7 @@ async function harness(modelText, modelStream = false) {
   const generate = await load(path.join(root, "app/api/generate/route.ts"));
   const consistencyRoute = await load(path.join(root, "app/api/consistency/route.ts"));
   const admin=await load(path.join(root,"app/api/admin/route.ts"));
+  const taskRoute=await load(path.join(root,"app/api/tasks/route.ts"));
   const publicationRoute=await load(path.join(root,"app/api/publication/route.ts"));
   const publicRoute=await load(path.join(root,"app/api/library/route.ts"));
   const publicationUtilities=(await load(path.join(root,"lib/publication.ts"))).namespace;
@@ -124,7 +126,9 @@ async function harness(modelText, modelStream = false) {
   const publication=fields=>publicationRoute.namespace.POST(new Request("https://novel.test/api/publication",{method:"POST",headers:{cookie,"Content-Type":"application/json"},body:JSON.stringify({projectId:"novel",...fields})}));
   const publicationInfo=()=>publicationRoute.namespace.GET(new Request("https://novel.test/api/publication?projectId=novel",{headers:{cookie}}));
   const library=params=>publicRoute.namespace.GET(new Request("https://novel.test/api/library?"+new URLSearchParams(params||{})));
-  return { get, post, ai, consistency, details, prompts, publication,publicationInfo,library,environment,cookie,admin:admin.namespace,raw:route.namespace,rawAI:generate.namespace,rawConsistency:consistencyRoute.namespace,rawPublication:publicationRoute.namespace,publicationUtilities,database: sqlite, close: () => sqlite.close() };
+  const tasks=(projectId="novel",id)=>taskRoute.namespace.GET(new Request("https://novel.test/api/tasks?"+new URLSearchParams({projectId,...(id?{id}:{})}),{headers:{cookie}}));
+  const cancelTask=(id,projectId="novel")=>taskRoute.namespace.POST(new Request("https://novel.test/api/tasks",{method:"POST",headers:{cookie,"Content-Type":"application/json"},body:JSON.stringify({action:"cancel",projectId,id})}));
+  return { get, post, ai, consistency, details,tasks,cancelTask,rawTasks:taskRoute.namespace, prompts, publication,publicationInfo,library,environment,cookie,admin:admin.namespace,raw:route.namespace,rawAI:generate.namespace,rawConsistency:consistencyRoute.namespace,rawPublication:publicationRoute.namespace,publicationUtilities,database: sqlite, close: () => sqlite.close() };
 }
 
 test("management auth protects all private APIs, rejects forged cookies and cross-origin writes",async()=>{
@@ -922,5 +926,139 @@ test("P0: publishing 50 long chapters writes sharded event history",async()=>{
   assert.ok(Buffer.byteLength(event.payload)<200000);
   assert.equal(h.database.prepare("SELECT COUNT(*) n FROM publication_event_chapters WHERE event_id=? AND side='after'").get(event.id).n,50);
   assert.equal(h.database.prepare("SELECT body FROM publication_event_chapters WHERE event_id=? AND chapter_id='c0'").get(event.id).body,"长".repeat(16000));
+ }finally{h.close();}
+});
+
+function modelEvent(delta){return "data: "+JSON.stringify({choices:[{delta:{content:delta}}]})+"\n\n";}
+test("P1: generation tasks replay a completed request without another provider call or quota charge",async()=>{
+ const h=await harness("虚构草稿🙂");try{
+  const args={kind:"body",selected:{id:"c3"},taskId:"p1-idempotent",endpoint:"https://api.deepseek.com/chat/completions",model:"deepseek-flash",key:"",stream:false};
+  const first=await h.ai(args);assert.equal(first.status,200);const output=await first.json();assert.equal(output.taskId,args.taskId);
+  const again=await h.ai({...args,stream:true});assert.equal(again.status,200);const sse=await again.text();assert.match(sse,/虚构草稿🙂/);assert.match(sse,/"done":true/);
+  assert.equal(h.prompts.length,1);
+  const overview=await (await h.tasks()).json();assert.equal(overview.quota.used,1);assert.equal(overview.quota.remaining,29);
+  const saved=(await (await h.tasks("novel",args.taskId)).json()).task;assert.equal(saved.status,"completed");assert.equal(saved.text,"虚构草稿🙂");assert.equal(saved.quota_charged,1);assert.equal(saved.result.runId,output.runId);
+  assert.equal((await h.ai({...args,kind:"bodyRewrite"})).status,409);
+  assert.equal((await h.tasks("private",args.taskId)).status,404);
+  assert.equal((await h.rawTasks.GET(new Request("https://novel.test/api/tasks?projectId=novel"))).status,401);
+  const raw=h.database.prepare("SELECT * FROM generation_tasks WHERE id=?").get(args.taskId);assert.ok(!JSON.stringify(raw).includes("offline-hosted-key"));assert.ok(!JSON.stringify(raw).includes("api.deepseek.com"));
+ }finally{h.close();}
+});
+test("P1: interrupted SSE is checkpointed, recoverable and resumes only on the same baseline",async()=>{
+ let attempt=0;const prefix="未完成的测试稿🙂".repeat(400),tail="后续虚构文字";
+ const h=await harness(()=>new Response(modelEvent(++attempt===1?prefix:tail)+(attempt===1?"":"data: [DONE]\n\n"),{headers:{"Content-Type":"text/event-stream"}}));
+ try{
+  const args={kind:"body",selected:{id:"c2"},taskId:"p1-partial",stream:true,instruction:"保持主角"};
+  const first=await h.ai(args);assert.equal(first.status,200);const content=await first.text();assert.match(content,/模型输出未正常完成/);assert.ok(!content.includes('"done":true'));
+  const raw=(await (await h.tasks("novel",args.taskId)).json()).task;assert.equal(raw.text,prefix);assert.equal(raw.status,"partial");assert.ok(raw.request.runId);
+  assert.ok(h.database.prepare("SELECT COUNT(*) n FROM generation_task_chunks WHERE task_id=?").get(args.taskId).n>1);
+  const continued=await h.ai({...args,taskId:"p1-resume",resumeTaskId:args.taskId,instruction:"不应该替换原指令"});assert.equal(continued.status,200);
+  const final=await continued.text();assert.match(final,/"done":true/);
+  const resumed=(await (await h.tasks("novel","p1-resume")).json()).task;
+  assert.equal(resumed.text,prefix+tail);assert.equal(resumed.status,"completed");assert.equal(resumed.resume_of,args.taskId);assert.ok(h.prompts[1].includes(prefix));assert.ok(h.prompts[1].includes("保持主角"));assert.ok(!h.prompts[1].includes("不应该替换原指令"));
+  assert.equal((await (await h.tasks("novel",args.taskId)).json()).task.text,prefix);
+  assert.equal((await h.post({action:"updateChapter",id:"c2",body:"作者新版"})).status,200);
+  assert.equal((await h.ai({...args,taskId:"p1-stale-resume",resumeTaskId:args.taskId})).status,409);
+  assert.equal(h.prompts.length,2);
+ }finally{h.close();}
+});
+test("P1: cancel prevents further checkpoint writes and preserves received prose",async()=>{
+ let controller;
+ const first="先保存的内容".repeat(250);
+ const h=await harness(()=>new Response(new ReadableStream({start(c){controller=c;c.enqueue(new TextEncoder().encode(modelEvent(first)));}}),{headers:{"Content-Type":"text/event-stream"}}));
+ try{
+  const args={kind:"body",selected:{id:"c1"},taskId:"p1-cancel",stream:true};
+  const response=await h.ai(args);assert.equal(response.status,200);const reader=response.body.getReader();
+  await reader.read();const acknowledged=await reader.read();assert.match(new TextDecoder().decode(acknowledged.value),/先保存的内容/);
+  assert.equal((await h.cancelTask(args.taskId)).status,200);
+  controller.enqueue(new TextEncoder().encode(modelEvent("停止后内容")+"data: [DONE]\n\n"));controller.close();
+  while(!(await reader.read()).done){}
+  const saved=(await (await h.tasks("novel",args.taskId)).json()).task;assert.equal(saved.status,"cancelled");assert.equal(saved.text,first);
+  assert.equal((await h.ai(args)).status,409);assert.equal(h.prompts.length,1);
+ }finally{h.close();}
+});
+test("P1: expired task lease reports interrupted without spending another model call",async()=>{
+ const h=await harness("已保存片段");try{
+  await h.ai({taskId:"p1-expired",selected:{id:"c4"}});
+  h.database.prepare("UPDATE generation_tasks SET status='running',lease_until=0 WHERE id='p1-expired'").run();
+  const task=(await (await h.tasks("novel","p1-expired")).json()).task;assert.equal(task.status,"interrupted");assert.equal(task.text,"已保存片段");
+  assert.equal((await h.ai({taskId:"p1-expired",selected:{id:"c4"}})).status,409);assert.equal(h.prompts.length,1);
+ }finally{h.close();}
+});
+
+test("P1: reference index is maintained and legacy unindexed runs remain safely invalidatable",async()=>{
+ const h=await harness();try{
+  const generated=await (await h.ai({selected:{id:"c20"},taskId:"indexed-run"})).json();
+  const run=h.database.prepare("SELECT refs,refs_indexed FROM reference_runs WHERE id=?").get(generated.runId);
+  assert.equal(run.refs_indexed,1);
+  assert.equal(h.database.prepare("SELECT COUNT(*) n FROM reference_items WHERE run_id=?").get(generated.runId).n,JSON.parse(run.refs).length);
+  // Recreate legacy rows with the same snapshot and no index; both fallback and backfill work.
+  const copy=h.database.prepare("INSERT INTO reference_runs(id,project_id,chapter_id,kind,snapshot,refs,created_at) SELECT ?,project_id,chapter_id,kind,snapshot,refs,created_at FROM reference_runs WHERE id=?");
+  copy.run("legacy-index-target",generated.runId);
+  const indexed=await (await h.consistency({action:"indexReferences"})).json();assert.equal(indexed.indexed,1);assert.equal(indexed.remaining,0);
+  assert.equal(h.database.prepare("SELECT refs_indexed FROM reference_runs WHERE id='legacy-index-target'").get().refs_indexed,1);
+  copy.run("legacy-unindexed",generated.runId);
+  assert.equal((await h.post({action:"updateChapter",id:"c19",synopsis:"前章新章纲"})).status,200);
+  for(const id of [generated.runId,"legacy-index-target","legacy-unindexed"])assert.equal(h.database.prepare("SELECT stale FROM reference_runs WHERE id=?").get(id).stale,1);
+ }finally{h.close();}
+});
+test("P1: bounded retrieval includes an explicitly relevant old memory in a 1000-chapter book and excludes future events",async()=>{
+ const h=await harness();try{
+  const insert=h.database.prepare("INSERT INTO chapters (id,project_id,position,title,synopsis,body,memory,memory_revision,updated_at) VALUES (?,?,?,?,?,?,?,1,?)");
+  for(let i=165;i<1000;i++)insert.run("long"+i,"novel",i,"长篇"+i,"本章一般事件","前文末段","普通事实"+i,"2026-12-30");
+  h.database.prepare("UPDATE chapters SET memory='远期钥匙关键证据_第一章',memory_revision=body_revision WHERE id='c0'").run();
+  h.database.prepare("UPDATE chapters SET memory='远期钥匙未来答案_禁止提前',memory_revision=body_revision WHERE id='long999'").run();
+  const s=await h.consistency({action:"saveEntry",kind:"foreshadow",name:"远期钥匙",content:"尚有伏笔",status:"confirmed"});assert.equal(s.status,200);
+  const r=await h.ai({selected:{id:"long900"},instruction:"远期钥匙",taskId:"long-memory-retrieval"});assert.equal(r.status,200);
+  const generated=await r.json(),prompt=h.prompts.at(-1);
+  assert.ok(prompt.includes("远期钥匙关键证据_第一章"));assert.ok(!prompt.includes("远期钥匙未来答案_禁止提前"));
+  const refs=JSON.parse(h.database.prepare("SELECT refs FROM reference_runs WHERE id=?").get(generated.runId).refs);
+  assert.ok(refs.some(x=>x.id==="c0"&&x.type==="legacyMemory"));assert.ok(refs.filter(x=>["memory","legacyMemory"].includes(x.type)).length<=52);
+ }finally{h.close();}
+});
+test("P1: scoped canon distinguishes character states, plans, foreshadow stage and evidence range",async()=>{
+ const h=await harness();try{
+  const older={action:"saveEntry",kind:"character",name:"林舟",content:"早期身份_MARK",status:"confirmed",effective_from_chapter_id:"c0",effective_until_chapter_id:"c4"};
+  const later={...older,content:"后期身份_MARK",effective_from_chapter_id:"c5",effective_until_chapter_id:null};
+  const [a,b]=[await h.consistency(older),await h.consistency(later)];assert.equal(a.status,200);assert.equal(b.status,200);
+  assert.equal((await h.consistency({action:"saveEntry",kind:"foreshadow",name:"密盒",content:"计划未来回收_PLAN",status:"confirmed",fact_state:"plan",foreshadow_stage:"planned"})).status,200);
+  await h.ai({selected:{id:"c3"},instruction:"林舟 密盒",taskId:"early-scope"});assert.ok(h.prompts.at(-1).includes("早期身份_MARK"));assert.ok(!h.prompts.at(-1).includes("后期身份_MARK"));assert.ok(h.prompts.at(-1).includes("作者规划，非已发生事实"));
+  await h.ai({selected:{id:"c8"},instruction:"林舟",taskId:"late-scope"});assert.ok(h.prompts.at(-1).includes("后期身份_MARK"));assert.ok(!h.prompts.at(-1).includes("早期身份_MARK"));
+  assert.equal((await h.consistency({action:"saveEntry",kind:"foreshadow",name:"密盒",content:"已经回收",status:"confirmed",foreshadow_stage:"resolved"})).status,400);
+  assert.equal((await h.consistency({action:"saveExtraction",chapterId:"c7",bodyRevision:1,result:{summary:"摘要",facts:"事实",candidates:[{kind:"foreshadow",name:"秘密",content:"伏笔回收_FACT",evidence:"BODY_7",foreshadow_stage:"resolved"}]}})).status,200);
+  const entry=h.database.prepare("SELECT * FROM setting_entries WHERE name='秘密'").get();assert.equal(entry.effective_from_chapter_id,"c7");assert.equal(entry.evidence_start,0);assert.equal(entry.evidence_end,6);assert.equal(entry.foreshadow_stage,"resolved");
+  assert.equal((await h.consistency({action:"acceptCandidates",ids:[entry.id]})).status,200);
+  await h.ai({selected:{id:"c6"},instruction:"秘密",taskId:"before-reveal"});assert.ok(!h.prompts.at(-1).includes("伏笔回收_FACT"));
+  await h.ai({selected:{id:"c7"},instruction:"秘密",taskId:"after-reveal"});assert.ok(h.prompts.at(-1).includes("伏笔回收_FACT"));
+  assert.equal((await h.post({action:"snapshotProject",projectId:"novel",reason:"temporal-test"})).status,200);
+  const snap=h.database.prepare("SELECT id FROM project_snapshots WHERE reason='temporal-test'").get();
+  const current=h.database.prepare("SELECT * FROM setting_entries WHERE id=?").get(entry.id);
+  assert.equal((await h.consistency({action:"saveEntry",...current,aliases:[],foreshadow_stage:"open",effective_from_chapter_id:"c8"})).status,200);
+  assert.equal((await h.post({action:"restoreSnapshot",id:snap.id})).status,200);
+  const restored=h.database.prepare("SELECT * FROM setting_entries WHERE id=?").get(entry.id);assert.equal(restored.foreshadow_stage,"resolved");assert.equal(restored.effective_from_chapter_id,"c7");assert.equal(restored.evidence_start,0);
+ }finally{h.close();}
+});
+test("P1: scan progress refuses a stale check even if body revision is unchanged",async()=>{
+ const h=await harness('{"findings":[]}');try{
+  const rule=await (await h.consistency({action:"saveEntry",kind:"world",name:"世界",content:"旧规则",hard:true,status:"confirmed"})).json();
+  const job=await (await h.consistency({action:"createJob",kind:"scan",start:1,end:1})).json();
+  await h.consistency({action:"jobState",id:job.id,status:"running",owner:"scan"});
+  const body=h.database.prepare("SELECT body FROM chapters WHERE id='c0'").get().body;
+  const r=await h.ai({kind:"checkDraft",selected:{id:"c0"},draft:body,taskId:"scan-c0"});assert.equal(r.status,200);
+  assert.equal((await h.consistency({action:"jobProgress",id:job.id,chapterId:"c0",bodyRevision:1,owner:"scan"})).status,200);
+  assert.equal((await h.consistency({action:"saveEntry",id:rule.id,version:rule.version,kind:"world",name:"世界",content:"新规则",hard:true,status:"confirmed"})).status,200);
+  assert.equal((await h.consistency({action:"jobProgress",id:job.id,chapterId:"c0",bodyRevision:1,owner:"scan"})).status,409);
+ }finally{h.close();}
+});
+
+test("P1: short streamed fragment is checkpointed on a timer even when provider stalls; actual usage is retained",async()=>{
+ let controller;
+ const h=await harness(()=>new Response(new ReadableStream({start(c){controller=c;c.enqueue(new TextEncoder().encode(modelEvent("短片段🙂")));}}),{headers:{"Content-Type":"text/event-stream"}}));try{
+  const r=await h.ai({taskId:"p1-timer",selected:{id:"c5"},stream:true});
+  const reader=r.body.getReader();await reader.read();const delta=await reader.read();assert.match(new TextDecoder().decode(delta.value),/短片段🙂/);
+  const checkpoint=(await (await h.tasks("novel","p1-timer")).json()).task;assert.equal(checkpoint.text,"短片段🙂");assert.equal(checkpoint.status,"running");
+  controller.enqueue(new TextEncoder().encode('data: {"choices":[],"usage":{"prompt_tokens":321,"completion_tokens":7,"total_tokens":328}}\n\ndata: [DONE]\n\n'));
+  controller.close();while(!(await reader.read()).done){}
+  const done=(await (await h.tasks("novel","p1-timer")).json()).task;assert.equal(done.status,"completed");assert.deepEqual(done.usage,{inputTokens:321,outputTokens:7,totalTokens:328});
  }finally{h.close();}
 });

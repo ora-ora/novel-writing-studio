@@ -4,10 +4,10 @@ import {Button} from "@/components/ui/button";
 import {Input} from "@/components/ui/input";
 import {Textarea} from "@/components/ui/textarea";
 import {Chapter,fetchChapterBatch} from "@/lib/chapters";
-import {parseJSON,SettingEntry} from "@/lib/longform";
+import {fingerprint,parseJSON,SettingEntry} from "@/lib/longform";
 import {toast} from "sonner";
 
-export type AIResult={text?:string;sourceHash?:string;runId?:string;checkId?:string;checkStale?:boolean;bodyRevision?:number;outlineRevision?:number;projectRevision?:number;orderRevision?:number;references?:{included:string[];excluded:string[];budget:number}};
+export type AIResult={usage?:{inputTokens:number;outputTokens:number;totalTokens:number};taskId?:string;text?:string;sourceHash?:string;runId?:string;checkId?:string;checkStale?:boolean;bodyRevision?:number;outlineRevision?:number;projectRevision?:number;orderRevision?:number;references?:{included:string[];excluded:string[];budget:number}};
 export type AIRunner=(payload:Record<string,unknown>,onDelta?:(delta:string)=>void)=>Promise<AIResult>;
 export async function consistencyRequest(projectId:string,action:string,fields:Record<string,unknown>={}){
  const response=await fetch("/api/consistency",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({projectId,action,...fields})});
@@ -16,7 +16,7 @@ export async function consistencyRequest(projectId:string,action:string,fields:R
 type Memory={chapter_id:string;title:string;position:number;body_revision:number;current_revision:number;summary:string;facts:string;updated_at:string};
 type Job={id:string;kind:string;chapters:string;completed:string;status:string;error:string};
 type Run={id:string;chapter_id:string;kind:string;refs:string;snapshot:string;stale:number;adopted:number};
-type Check={id:string;chapter_id:string;findings:string;resolutions:string;stale:number;created_at:string};
+type Check={id:string;chapter_id:string;findings:string;resolutions:string;stale:number;created_at:string;draft_hash?:string};
 type Data={entries:SettingEntry[];memories:Memory[];jobs:Job[];runs:Run[];checks:Check[]};
 const kindNames:Record<string,string>={character:"人物",world:"世界规则",timeline:"时间线",foreshadow:"伏笔"};
 export default function LongformPanel({projectId,chapters,run,before,onChange,stop,refresh=0}:{projectId:string;chapters:Chapter[];run:AIRunner;before:()=>Promise<boolean>;onChange:()=>Promise<void>;stop:()=>void;refresh?:number}){
@@ -55,8 +55,9 @@ export default function LongformPanel({projectId,chapters,run,before,onChange,st
     const [row]=await fetchChapterBatch(projectId,[id],"body");
     const latest=await load(true),existing=latest.memories.find(m=>m.chapter_id===id);
     if(job.kind==="scan"){
-     if(parseJSON<Record<string,number>>(job.completed,{})[id]===row.body_revision)continue;
-     setStream("");await run({kind:"checkDraft",selected:{id},draft:row.body},delta=>{if(alive.current)setStream(s=>s+delta);});
+     const validCheck=latest.checks?.find(c=>c.chapter_id===id&&!c.stale);
+     if(parseJSON<Record<string,number>>(job.completed,{})[id]===row.body_revision&&validCheck?.draft_hash===await fingerprint(row.body))continue;
+     setStream("");await run({kind:"checkDraft",selected:{id,body_revision:row.body_revision,outline_revision:row.outline_revision},draft:row.body},delta=>{if(alive.current)setStream(s=>s+delta);});
      await consistencyRequest(projectId,"jobProgress",{id:job.id,chapterId:id,bodyRevision:row.body_revision,owner:owner.current});
     }else{
      if(existing&&existing.body_revision===row.body_revision){await consistencyRequest(projectId,"jobProgress",{id:job.id,chapterId:id,bodyRevision:row.body_revision,owner:owner.current});continue;}
@@ -79,6 +80,7 @@ export default function LongformPanel({projectId,chapters,run,before,onChange,st
  const candidates=data.entries.filter(e=>e.status==="candidate");
  const safe=candidates.filter(e=>e.evidence&&!data.entries.some(other=>other.id!==e.id&&other.status!=="ignored"&&other.kind===e.kind&&other.name===e.name&&other.content!==e.content));
  return <details className="longform-panel"><summary>设定集、逐章记忆与影响追踪 <span>{candidates.length} 项待确认</span></summary>
+  <div className="longform-actions"><Button size="sm" variant="outline" disabled={busy} onClick={async()=>{try{const r=await fetch("/api/consistency",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({projectId,action:"indexReferences"})});const data=await r.json() as {indexed?:number;remaining?:number;error?:string};if(!r.ok)throw new Error(data.error);toast.success(`已索引 ${data.indexed||0} 条，剩余 ${data.remaining||0} 条（不调用 AI）`);}catch(e){toast.error(e instanceof Error?e.message:"索引建立失败");}}}>整理历史引用索引</Button></div>
   <p className="dialog-note">自由资料继续保留。正式设定用于约束生成；正文提取的候选须确认，有来源可追溯。</p>
   {error&&<p role="alert" className="stale-note">{error}<Button size="sm" variant="outline" onClick={()=>void load().catch(e=>setError(e.message))}>重试读取</Button></p>}
   <div className="longform-actions">
@@ -99,6 +101,10 @@ export default function LongformPanel({projectId,chapters,run,before,onChange,st
    }}><option value="">作为新条目复核</option>{data.entries.filter(entry=>entry.status==="confirmed"&&entry.kind===editing.kind).map(entry=><option key={entry.id} value={entry.id}>{entry.name}</option>)}</select></label>}
    <label>类型<select value={editing.kind} onChange={e=>setEditing({...editing,kind:e.target.value})}>{Object.entries(kindNames).map(([key,label])=><option key={key} value={key}>{label}</option>)}</select></label>
    <label>名称<Input value={editing.name} onChange={e=>setEditing({...editing,name:e.target.value})}/></label>
+   <label>事实类型<select value={editing.fact_state||"fact"} onChange={e=>setEditing({...editing,fact_state:e.target.value})}><option value="fact">已经确认的事实</option><option value="plan">作者规划（尚未发生）</option></select></label>
+   <label>生效章<select value={editing.effective_from_chapter_id||""} onChange={e=>setEditing({...editing,effective_from_chapter_id:e.target.value||null})}><option value="">全书开端</option>{chapters.map((c,i)=><option key={c.id} value={c.id}>第 {i+1} 章 {c.title}</option>)}</select></label>
+   <label>截止章（含）<select value={editing.effective_until_chapter_id||""} onChange={e=>setEditing({...editing,effective_until_chapter_id:e.target.value||null})}><option value="">不限</option>{chapters.map((c,i)=><option key={c.id} value={c.id}>第 {i+1} 章 {c.title}</option>)}</select></label>
+   {editing.kind==="foreshadow"&&<label>伏笔阶段<select value={editing.foreshadow_stage||"unspecified"} onChange={e=>setEditing({...editing,foreshadow_stage:e.target.value})}><option value="unspecified">未标注</option><option value="planned">计划</option><option value="open">已埋设</option><option value="developed">推进中</option><option value="resolved">已回收</option></select></label>}
    <label>内容与适用时间<Textarea rows={5} value={editing.content} onChange={e=>setEditing({...editing,content:e.target.value})} placeholder="记录事实、适用时间和人物认知边界，避免把未来变化当成当前状态。"/></label>
    <details><summary>别名与引用规则</summary><label>明确指向同一人物的别名，以逗号分隔<Input value={parseJSON<string[]>(editing.aliases,[]).join("，")} onChange={e=>setEditing({...editing,aliases:JSON.stringify(e.target.value.split(/[,，]/).map(x=>x.trim()).filter(Boolean))})}/></label>
     <label><input type="checkbox" checked={!!editing.hard} onChange={e=>setEditing({...editing,hard:e.target.checked?1:0})}/> 硬性规则，每章参考</label>
@@ -108,7 +114,8 @@ export default function LongformPanel({projectId,chapters,run,before,onChange,st
   </section>}
   <div className="setting-list">{data.entries.filter(e=>e.status===filter).map(entry=><article className="setting-card" key={entry.id}>
    <strong>{kindNames[entry.kind]} · {entry.name}</strong><small>v{entry.version}{entry.source_chapter_id?" · 来自第 "+((chapters.find(c=>c.id===entry.source_chapter_id)?.position??-1)+1)+" 章":""}</small>
-   <p>{entry.content}</p>{entry.evidence&&<blockquote>依据：{entry.evidence}</blockquote>}
+   <small>{entry.fact_state==="plan"?"作者规划 · 未发生":"已确认后可作事实"}{entry.effective_from_chapter_id?" · 生效："+(chapters.find(c=>c.id===entry.effective_from_chapter_id)?.title||"锚点已删除"):""}{entry.effective_until_chapter_id?" · 截止："+(chapters.find(c=>c.id===entry.effective_until_chapter_id)?.title||"锚点已删除"):""}{entry.kind==="foreshadow"&&entry.foreshadow_stage&&entry.foreshadow_stage!=="unspecified"?" · "+({planned:"计划",open:"已埋设",developed:"推进中",resolved:"已回收"} as Record<string,string>)[entry.foreshadow_stage]:""}</small>
+   <p>{entry.content}</p>{entry.evidence&&<blockquote>依据：{entry.evidence}{entry.evidence_start!=null&&entry.evidence_end!=null&&<small> · 原文 UTF-16 位置 {entry.evidence_start}–{entry.evidence_end}</small>}</blockquote>}
    <div className="longform-actions"><Button size="sm" variant="outline" disabled={busy} onClick={()=>setEditing(entry)}>复核／合并编辑</Button>{entry.status==="candidate"&&<><Button size="sm" disabled={busy} onClick={()=>void action("acceptCandidates",{ids:[entry.id]})}>确认</Button><Button size="sm" variant="ghost" disabled={busy} onClick={()=>void action("saveEntry",{...entry,aliases:parseJSON(entry.aliases,[]),status:"ignored"})}>忽略</Button></>}</div>
   </article>)}</div>
   <details className="memory-list"><summary>逐章摘要与事实记忆（{data.memories.length}）</summary>{data.memories.map(m=><article className="setting-card" key={m.chapter_id}><strong>第 {m.position+1} 章 {m.title}</strong><small>{m.body_revision===m.current_revision?"记忆已更新":"正文已变 · 记忆待更新"}</small><p>{m.summary}</p><details><summary>普通事实</summary><p>{m.facts}</p></details><div className="longform-actions"><Button size="sm" variant="outline" disabled={busy} onClick={()=>setMemory(m)}>编辑记忆</Button><Button size="sm" variant="outline" disabled={busy} onClick={async()=>{if(!await before())return;setBusy(true);try{await extract(m.chapter_id);await load();await onChange();}catch(e){toast.error(e instanceof Error?e.message:"失败");}finally{setBusy(false);setStream("");}}}>重新提取</Button></div></article>)}</details>

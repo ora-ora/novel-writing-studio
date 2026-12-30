@@ -120,6 +120,27 @@
       "when": 1798602518781,
       "tag": "0016_p0_publication_history_parts",
       "breakpoints": true
+    },
+    {
+      "idx": 17,
+      "version": "6",
+      "when": 1798603113420,
+      "tag": "0017_p1_generation_tasks",
+      "breakpoints": true
+    },
+    {
+      "idx": 18,
+      "version": "6",
+      "when": 1798603447673,
+      "tag": "0018_p1_reference_index",
+      "breakpoints": true
+    },
+    {
+      "idx": 19,
+      "version": "6",
+      "when": 1798603602266,
+      "tag": "0019_p1_temporal_settings",
+      "breakpoints": true
     }
   ]
 }

@@ -91,7 +91,7 @@ export const settingEntries=sqliteTable("setting_entries",{
  kind:text("kind").notNull(),name:text("name").notNull(),aliases:text("aliases").notNull().default("[]"),
  content:text("content").notNull(),status:text("status").notNull().default("candidate"),hard:integer("hard").notNull().default(0),
  revealPosition:integer("reveal_position"),revealChapterId:text("reveal_chapter_id"),sourceChapterId:text("source_chapter_id"),sourceRevision:integer("source_revision"),
- evidence:text("evidence").notNull().default(""),version:integer("version").notNull().default(1),updatedAt:text("updated_at").notNull()
+ evidence:text("evidence").notNull().default(""),effectiveFromChapterId:text("effective_from_chapter_id"),effectiveUntilChapterId:text("effective_until_chapter_id"),factState:text("fact_state").notNull().default("fact"),foreshadowStage:text("foreshadow_stage").notNull().default("unspecified"),evidenceStart:integer("evidence_start"),evidenceEnd:integer("evidence_end"),version:integer("version").notNull().default(1),updatedAt:text("updated_at").notNull()
 },table=>[index("idx_setting_project").on(table.projectId,table.status)]);
 export const settingVersions=sqliteTable("setting_versions",{
  entryId:text("entry_id").notNull(),version:integer("version").notNull(),payload:text("payload").notNull(),createdAt:text("created_at").notNull()
@@ -104,13 +104,13 @@ export const chapterMemories=sqliteTable("chapter_memories",{
 export const referenceRuns=sqliteTable("reference_runs",{
  id:text("id").primaryKey(),projectId:text("project_id").notNull().references(()=>projects.id),chapterId:text("chapter_id"),
  kind:text("kind").notNull(),snapshot:text("snapshot").notNull(),refs:text("refs").notNull(),
- stale:integer("stale").notNull().default(0),adopted:integer("adopted").notNull().default(0),createdAt:text("created_at").notNull()
-},table=>[index("idx_reference_project").on(table.projectId,table.chapterId)]);
+ stale:integer("stale").notNull().default(0),adopted:integer("adopted").notNull().default(0),refsIndexed:integer("refs_indexed").notNull().default(0),createdAt:text("created_at").notNull()
+},table=>[index("idx_reference_project").on(table.projectId,table.chapterId),index("idx_reference_unindexed").on(table.projectId,table.refsIndexed,table.stale)]);
 export const consistencyChecks=sqliteTable("consistency_checks",{
  id:text("id").primaryKey(),projectId:text("project_id").notNull().references(()=>projects.id),chapterId:text("chapter_id"),runId:text("run_id"),
  draftHash:text("draft_hash").notNull(),findings:text("findings").notNull(),resolutions:text("resolutions").notNull().default("{}"),
  stale:integer("stale").notNull().default(0),createdAt:text("created_at").notNull()
-});
+},t=>[index("idx_consistency_latest").on(t.projectId,t.chapterId,t.createdAt,t.id)]);
 export const extractionJobs=sqliteTable("extraction_jobs",{
  id:text("id").primaryKey(),projectId:text("project_id").notNull().references(()=>projects.id),chapters:text("chapters").notNull(),
  kind:text("kind").notNull().default("extract"),status:text("status").notNull().default("paused"),completed:text("completed").notNull().default("{}"),
@@ -170,3 +170,28 @@ export const publicationEventChapters=sqliteTable("publication_event_chapters",{
  chapterId:text("chapter_id").notNull(),side:text("side").notNull(),title:text("title").notNull(),
  body:text("body").notNull(),metadata:text("metadata").notNull().default("{}")
 },t=>[primaryKey({columns:[t.eventId,t.chapterId,t.side]})]);
+
+// The task record contains only safe request metadata; API keys and provider
+// endpoints are never persisted. Raw output checkpoints live in bounded rows.
+export const generationTasks=sqliteTable("generation_tasks",{
+ id:text("id").primaryKey(),projectId:text("project_id").notNull().references(()=>projects.id),
+ chapterId:text("chapter_id"),kind:text("kind").notNull(),model:text("model").notNull(),
+ hosted:integer("hosted").notNull().default(0),requestHash:text("request_hash").notNull(),
+ requestMeta:text("request_meta").notNull().default("{}"),resultMeta:text("result_meta").notNull().default("{}"),
+ status:text("status").notNull().default("running"),chunkCount:integer("chunk_count").notNull().default(0),
+ outputChars:integer("output_chars").notNull().default(0),quotaCharged:integer("quota_charged").notNull().default(0),
+ leaseUntil:integer("lease_until").notNull().default(0),errorCode:text("error_code").notNull().default(""),
+ resumeOf:text("resume_of"),createdAt:text("created_at").notNull(),updatedAt:text("updated_at").notNull()
+},t=>[index("idx_generation_tasks_project").on(t.projectId,t.createdAt)]);
+export const generationTaskChunks=sqliteTable("generation_task_chunks",{
+ taskId:text("task_id").notNull().references(()=>generationTasks.id,{onDelete:"cascade"}),
+ sequence:integer("sequence").notNull(),text:text("text").notNull()
+},t=>[primaryKey({columns:[t.taskId,t.sequence]})]);
+
+// Lightweight inverted index into immutable reference records. Existing rows
+// remain readable with a safe fallback until bounded backfill completes.
+export const referenceItems=sqliteTable("reference_items",{
+ runId:text("run_id").notNull().references(()=>referenceRuns.id,{onDelete:"cascade"}),
+ projectId:text("project_id").notNull(),refIndex:integer("ref_index").notNull(),
+ resourceType:text("resource_type").notNull(),resourceId:text("resource_id").notNull()
+},t=>[primaryKey({columns:[t.runId,t.refIndex]}),index("idx_reference_item_resource").on(t.projectId,t.resourceType,t.resourceId,t.runId)]);

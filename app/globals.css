@@ -359,3 +359,9 @@ body {
   .main-top .sidebar-toggle{min-width:96px;padding:0 6px;gap:4px}
   .main-area .main-top .story-settings-button{padding:0 4px}
 }
+
+.task-center .task-list{display:grid;gap:8px;max-height:300px;overflow:auto;margin-top:8px}
+.task-center .task-row{border:1px solid var(--border);border-radius:8px;padding:8px;display:grid;gap:4px;min-width:0}
+.task-center .task-row small{color:var(--muted-foreground);overflow-wrap:anywhere}
+.task-center .task-recovery{display:grid;gap:8px;margin-top:10px;min-width:0}
+.task-center .task-recovery textarea{width:100%;min-width:0;resize:vertical;white-space:pre-wrap}
