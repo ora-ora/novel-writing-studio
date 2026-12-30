@@ -7,7 +7,7 @@ import {Chapter,fetchChapterBatch} from "@/lib/chapters";
 import {parseJSON,SettingEntry} from "@/lib/longform";
 import {toast} from "sonner";
 
-export type AIResult={text?:string;sourceHash?:string;runId?:string;checkId?:string;checkStale?:boolean;bodyRevision?:number;references?:{included:string[];excluded:string[];budget:number}};
+export type AIResult={text?:string;sourceHash?:string;runId?:string;checkId?:string;checkStale?:boolean;bodyRevision?:number;outlineRevision?:number;projectRevision?:number;orderRevision?:number;references?:{included:string[];excluded:string[];budget:number}};
 export type AIRunner=(payload:Record<string,unknown>,onDelta?:(delta:string)=>void)=>Promise<AIResult>;
 export async function consistencyRequest(projectId:string,action:string,fields:Record<string,unknown>={}){
  const response=await fetch("/api/consistency",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({projectId,action,...fields})});

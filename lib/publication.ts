@@ -43,15 +43,22 @@ export async function publicationPlan(database:D1Database,projectId:string,selec
  const token=await fingerprint({projectId,profileRevision:profile.revision,bookRevision:book?.revision||0,changes:changes.map(c=>[c.id,c.hash]),order,syncOrder});
  return {token,profile,book,published,chosen,changes,order,orderTitles:order.map(id=>({id,title:chosen.find(c=>c.id===id)?.title||published.find(c=>c.chapter_id===id)?.title||"未命名章节"})),syncOrder};
 }
-export async function withdrawPublication(database:D1Database,projectId:string,chapterId?:string){
+export function eventChapterStatement(database:D1Database,eventId:string,side:"before"|"after",chapterId:string,title:string,body:string,metadata:Record<string,unknown>={}){
+ const {body:_ignored,...small}=metadata;
+ return database.prepare("INSERT INTO publication_event_chapters (event_id,chapter_id,side,title,body,metadata) VALUES (?,?,?,?,?,?)").bind(eventId,chapterId,side,title,body,JSON.stringify(small));
+}
+export async function withdrawalStatements(database:D1Database,projectId:string,chapterId?:string){
  const book=await database.prepare("SELECT * FROM published_books WHERE project_id=?").bind(projectId).first<Record<string,unknown>>();
- if(!book)return;
+ if(!book)return [];
  const revision=Number(book.revision)+1,createdAt=new Date().toISOString();
  const chapter=chapterId?await database.prepare("SELECT * FROM published_chapters WHERE project_id=? AND chapter_id=?").bind(projectId,chapterId).first():null;
+ const eventId=projectId+":"+revision;
  const statements=[
-  database.prepare("INSERT INTO publication_events (id,project_id,revision,event,payload,created_at) VALUES (?,?,?,?,?,?)").bind(projectId+":"+revision,projectId,revision,chapterId?"unpublish_chapter":"withdraw_book",JSON.stringify({book,chapter}),createdAt),
+  database.prepare("INSERT INTO publication_events (id,project_id,revision,event,payload,created_at) VALUES (?,?,?,?,?,?)").bind(eventId,projectId,revision,chapterId?"unpublish_chapter":"withdraw_book",JSON.stringify({format:2,book,chapterId:chapterId||null}),createdAt),
   database.prepare("UPDATE published_books SET revision=?,updated_at=?,visible=? WHERE project_id=?").bind(revision,createdAt,chapterId?book.visible:0,projectId)
  ];
+ if(chapterId&&chapter)statements.push(eventChapterStatement(database,eventId,"before",chapterId,String(chapter.title),String(chapter.body),chapter as Record<string,unknown>));
  if(chapterId)statements.push(database.prepare("UPDATE published_chapters SET visible=0,updated_at=? WHERE project_id=? AND chapter_id=?").bind(createdAt,projectId,chapterId));
- await database.batch(statements);
+ return statements;
 }
+export async function withdrawPublication(database:D1Database,projectId:string,chapterId?:string){const statements=await withdrawalStatements(database,projectId,chapterId);if(statements.length)await database.batch(statements);}

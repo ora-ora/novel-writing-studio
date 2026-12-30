@@ -1,4 +1,5 @@
-import { integer, sqliteTable, text, index, primaryKey } from "drizzle-orm/sqlite-core";
+import {sql} from "drizzle-orm";
+import { integer, sqliteTable, text, index, primaryKey, check } from "drizzle-orm/sqlite-core";
 
 export const projects = sqliteTable("projects", {
   id: text("id").primaryKey(),
@@ -14,8 +15,10 @@ export const projects = sqliteTable("projects", {
   tags:text("tags").notNull().default(""),
   updatedAt: text("updated_at").notNull(),
   workspaceId: text("workspace_id").notNull().default("legacy"),
+  projectRevision: integer("project_revision").notNull().default(1),
+  orderRevision: integer("order_revision").notNull().default(1),
   deletedAt: text("deleted_at"),
-});
+},t=>[check("positive_project_revision",sql`${t.projectRevision}>0`),check("positive_order_revision",sql`${t.orderRevision}>0`)]);
 
 export const chapters = sqliteTable("chapters", {
   id: text("id").primaryKey(),
@@ -140,3 +143,30 @@ export const publicationEvents=sqliteTable("publication_events",{
  id:text("id").primaryKey(),projectId:text("project_id").notNull().references(()=>projects.id),
  revision:integer("revision").notNull(),event:text("event").notNull(),payload:text("payload").notNull(),createdAt:text("created_at").notNull()
 },table=>[index("idx_publication_history").on(table.projectId,table.createdAt)]);
+
+// V2 snapshots store an immutable content row once per chapter revision and
+// small per-snapshot manifests. Legacy snapshots remain readable.
+export const chapterRevisionContents=sqliteTable("chapter_revision_contents",{
+ chapterId:text("chapter_id").notNull(),projectId:text("project_id").notNull().references(()=>projects.id),
+ bodyRevision:integer("body_revision").notNull(),outlineRevision:integer("outline_revision").notNull(),
+ title:text("title").notNull(),synopsis:text("synopsis").notNull(),body:text("body").notNull()
+},t=>[primaryKey({columns:[t.chapterId,t.bodyRevision,t.outlineRevision]}),index("idx_revision_content_project").on(t.projectId)]);
+export const projectSnapshotItems=sqliteTable("project_snapshot_items",{
+ snapshotId:text("snapshot_id").notNull().references(()=>projectSnapshots.id,{onDelete:"cascade"}),
+ kind:text("kind").notNull(),itemId:text("item_id").notNull(),payload:text("payload").notNull()
+},t=>[primaryKey({columns:[t.snapshotId,t.kind,t.itemId]})]);
+// One adoption ID represents one immutable proposed mutation. Retrying a
+// committed adoption returns its saved revision rather than applying it again.
+export const draftAdoptions=sqliteTable("draft_adoptions",{
+ id:text("id").primaryKey(),projectId:text("project_id").notNull().references(()=>projects.id),
+ chapterId:text("chapter_id").notNull(),inputHash:text("input_hash").notNull(),
+ bodyRevision:integer("body_revision").notNull(),outlineRevision:integer("outline_revision").notNull(),
+ createdAt:text("created_at").notNull()
+});
+// Publishing history is sharded by chapter and side. Never aggregate long
+// chapter bodies into the event header (which has D1's single-row ceiling).
+export const publicationEventChapters=sqliteTable("publication_event_chapters",{
+ eventId:text("event_id").notNull().references(()=>publicationEvents.id,{onDelete:"cascade"}),
+ chapterId:text("chapter_id").notNull(),side:text("side").notNull(),title:text("title").notNull(),
+ body:text("body").notNull(),metadata:text("metadata").notNull().default("{}")
+},t=>[primaryKey({columns:[t.eventId,t.chapterId,t.side]})]);

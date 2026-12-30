@@ -1,6 +1,6 @@
 import {env} from "cloudflare:workers";
 import {privateResponse,requireAdmin} from "../../../lib/admin-auth";
-import {chapterHash,normalizeTags,publicationPlan,PublicationChapter,PublicationProfile,SourceChapter,validateCover,withdrawPublication} from "../../../lib/publication";
+import {eventChapterStatement,chapterHash,normalizeTags,publicationPlan,PublicationChapter,PublicationProfile,SourceChapter,validateCover,withdrawPublication} from "../../../lib/publication";
 export const runtime="edge";
 const fail=(error:string,status=400)=>privateResponse(Response.json({error},{status}));
 const cut=(value:unknown,max:number)=>String(value??"").slice(0,max);
@@ -45,13 +45,15 @@ export async function POST(request:Request){
    const plan=await publicationPlan(d,projectId,data.ids.map(String),data.syncOrder===true);
    if(data.action==="preview")return privateResponse(Response.json({token:plan.token,profile:{...plan.profile,cover:undefined,hasCover:!!plan.profile.cover},changes:plan.changes,order:plan.orderTitles,wasVisible:!!plan.book?.visible,counts:{added:plan.changes.filter(c=>c.type==="new").length,updated:plan.changes.filter(c=>c.type==="update").length,unchanged:plan.changes.filter(c=>c.type==="unchanged").length}}));
    if(data.token!==plan.token)return fail("创作稿或公开信息已变化，请重新预览后发布",409);
-   const time=new Date().toISOString(),revision=Number(plan.book?.revision||0)+1,p=plan.profile;
+   const time=new Date().toISOString(),revision=Number(plan.book?.revision||0)+1,p=plan.profile,eventId=projectId+":"+revision;
    const statements=[
-    d.prepare("INSERT INTO publication_events (id,project_id,revision,event,payload,created_at) VALUES (?,?,?,?,?,?)").bind(projectId+":"+revision,projectId,revision,"publish",JSON.stringify({before:plan.book,beforeChapters:plan.published.filter(c=>plan.chosen.some(s=>s.id===c.chapter_id)),afterProfile:p,afterChapters:plan.chosen.map(c=>({id:c.id,title:c.title,body:c.body})),order:plan.order}),time),
+    d.prepare("INSERT INTO publication_events (id,project_id,revision,event,payload,created_at) VALUES (?,?,?,?,?,?)").bind(eventId,projectId,revision,"publish",JSON.stringify({format:2,before:plan.book,beforeChapterIds:plan.published.filter(c=>plan.chosen.some(s=>s.id===c.chapter_id)).map(c=>c.chapter_id),afterProfile:p,afterChapterIds:plan.chosen.map(c=>c.id),order:plan.order}),time),
     d.prepare("INSERT INTO published_books (project_id,title,author,intro,tags,status,cover,visible,revision,published_at,updated_at) VALUES (?,?,?,?,?,?,?,1,?,?,?) ON CONFLICT(project_id) DO UPDATE SET title=excluded.title,author=excluded.author,intro=excluded.intro,tags=excluded.tags,status=excluded.status,cover=excluded.cover,visible=1,revision=excluded.revision,updated_at=excluded.updated_at").bind(projectId,p.title,p.author,p.intro,p.tags,p.status,p.cover,revision,time,time)
    ];
    for(const c of plan.chosen){
     const previous=plan.published.find(ch=>ch.chapter_id===c.id);
+    if(previous)statements.push(eventChapterStatement(d,eventId,"before",c.id,previous.title,previous.body,previous));
+    statements.push(eventChapterStatement(d,eventId,"after",c.id,c.title,c.body,{position:plan.order.indexOf(c.id),revision:(previous?.revision||0)+1,source_hash:plan.changes.find(ch=>ch.id===c.id)!.hash}));
     statements.push(d.prepare("INSERT INTO published_chapters (project_id,chapter_id,title,body,position,source_hash,revision,visible,published_at,updated_at) VALUES (?,?,?,?,?,?,?,1,?,?) ON CONFLICT(project_id,chapter_id) DO UPDATE SET title=excluded.title,body=excluded.body,position=excluded.position,source_hash=excluded.source_hash,revision=excluded.revision,visible=1,updated_at=excluded.updated_at").bind(projectId,c.id,c.title,c.body,plan.order.indexOf(c.id),plan.changes.find(ch=>ch.id===c.id)!.hash,(previous?.revision||0)+1,time,time));
    }
    statements.push(d.prepare("UPDATE published_chapters SET position=(SELECT CAST(key AS INTEGER) FROM json_each(?) WHERE value=published_chapters.chapter_id) WHERE project_id=? AND chapter_id IN (SELECT value FROM json_each(?))").bind(JSON.stringify(plan.order),projectId,JSON.stringify(plan.order)));

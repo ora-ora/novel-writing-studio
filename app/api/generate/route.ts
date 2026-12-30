@@ -1,12 +1,12 @@
 import { requireAdmin, privateResponse } from "../../../lib/admin-auth";
-import { collectContext, contextBudget, fingerprint, parseJSON, saveReferenceRun, Reference } from "../../../lib/longform";
+import { collectContext, contextBudget, projectContextText, fingerprint, parseJSON, saveReferenceRun, Reference } from "../../../lib/longform";
 import { cleanAIChapterTitle } from "../../../lib/chapter-title";
 import { mergeCreativeStyle } from "../../../lib/creative-style";
 import { env } from "cloudflare:workers";
 
 export const runtime = "edge";
 
-type Chapter = {id?:string;title:string; synopsis:string; body?:string;body_revision?:number;memory_revision?:number};
+type Chapter = {id?:string;title:string; synopsis:string; body?:string;body_revision?:number;outline_revision?:number;memory_revision?:number};
 const error = (message:string,status=400) => Response.json({error:message},{status});
 function endpoint(raw: string) {
   const u = new URL(raw);
@@ -27,7 +27,7 @@ function parseChapters(text:string) {
 }
 async function handlePOST(request:Request) {
   try {
-    const input = await request.json() as {kind:string; endpoint:string; key:string; model:string; title:string; summary:string; story_bible:string; book_outline?:string; genre:string; style:string; chapters:Chapter[]; selected?:Chapter; instruction?:string; count?:number; temperature?:number; field?:string; operation?:string; stream?:boolean; projectId?:string; selection?:string; afterChapterId?:string; cursor?:number; fieldSelection?:string; draft?:string; runId?:string; contextWindow?:number; include?:string[]; exclude?:string[]};
+    const input = await request.json() as {kind:string; endpoint:string; key:string; model:string; title:string; summary:string; story_bible:string; book_outline?:string; genre:string; style:string; chapters:Chapter[]; selected?:Chapter; expectedBodyRevision?:number; expectedOutlineRevision?:number; instruction?:string; count?:number; temperature?:number; field?:string; operation?:string; stream?:boolean; projectId?:string; selection?:string; afterChapterId?:string; cursor?:number; fieldSelection?:string; draft?:string; runId?:string; contextWindow?:number; include?:string[]; exclude?:string[]};
     const defaultEndpoint = "https://api.deepseek.com/chat/completions";
     const defaultModel = "deepseek-flash";
     const useHostedDeepSeek =
@@ -38,19 +38,25 @@ async function handlePOST(request:Request) {
     const key = useHostedDeepSeek ? env.DEEPSEEK_API_KEY : input.key;
     if (!key) return error("请填写自定义模型密钥，或选择已配置的 DeepSeek");
     const kind = input.kind;
+    let projectSnapshot:Record<string,unknown>|undefined;
     let chapters: Chapter[] = Array.isArray(input.chapters) ? input.chapters.slice(0,150) : [];
     if(input.projectId){
       const database=env.DB;
       if(!database)return error("数据库暂不可用",503);
-      const active=await database.prepare("SELECT id FROM projects WHERE id=? AND deleted_at IS NULL").bind(input.projectId).first();
+      const active=await database.prepare("SELECT * FROM projects WHERE id=? AND deleted_at IS NULL").bind(input.projectId).first<Record<string,unknown>>();
       if(!active)return error("作品不存在或已删除",403);
+      projectSnapshot=active;
+      // Never trust stale client metadata for persistent projects. An unsaved
+      // new work without projectId is a separate draft-only flow.
+      for(const field of ["title","summary","story_bible","genre","style","book_outline"] as const)input[field]=String(active[field]||"");
       // Reading pages are lazy. Build AI context from the selected database work,
       // independently of which chapters happen to be loaded in the browser.
       const rows = await database.prepare("SELECT id,title,synopsis,memory,position,body_revision,memory_revision FROM chapters WHERE project_id=? AND deleted_at IS NULL ORDER BY position,id").bind(input.projectId).all<Chapter & { memory: string; position: number }>();
       chapters = rows.results.map(c=>({...c,memory:c.body_revision===c.memory_revision?c.memory:""}));
       if (input.selected?.id) {
-        const selected = await database.prepare("SELECT id,title,synopsis,body,body_revision FROM chapters WHERE id=? AND project_id=? AND deleted_at IS NULL").bind(input.selected.id,input.projectId).first<Chapter>();
+        const selected = await database.prepare("SELECT id,title,synopsis,body,body_revision,outline_revision FROM chapters WHERE id=? AND project_id=? AND deleted_at IS NULL").bind(input.selected.id,input.projectId).first<Chapter>();
         if (!selected) return error("目标章节不存在或已删除",404);
+        if(input.expectedBodyRevision!==undefined&&Number(input.expectedBodyRevision)!==selected.body_revision||input.expectedOutlineRevision!==undefined&&Number(input.expectedOutlineRevision)!==selected.outline_revision)return error("目标章节已变化，请刷新后生成",409);
         input.selected = selected;
         if (kind === "body") {
           const at = chapters.findIndex(c => c.id === selected.id);
@@ -67,11 +73,11 @@ async function handlePOST(request:Request) {
     const referenceChapterId=["outline","append","bookOutline"].includes(kind)?undefined:input.selected?.id;
     const contextualKinds=["outline","append","insert","rewrite","body","continue","bodyRewrite","selection","checkDraft","bookOutline","projectField","reviewSettings"];
     if(input.projectId&&contextualKinds.includes(kind)){
-      referenceContext=await collectContext(env.DB!,input.projectId,referenceChapterId,kind,String(input.instruction||"")+" "+String(input.draft||"").slice(0,12000),input.contextWindow,input.include||[],input.exclude||[]);
+      referenceContext=await collectContext(env.DB!,input.projectId,referenceChapterId,kind,String(input.instruction||"")+" "+String(input.draft||"").slice(0,12000),input.contextWindow,input.include||[],input.exclude||[],projectSnapshot);
     }
     const budget=referenceContext?.budget||contextBudget(input.contextWindow);
     const outline = chapters.map((c,i)=>`第${i+1}章 ${c.title}：${c.synopsis}`).join("\n").slice(-Math.floor(budget*.22));
-    const context = `书名：${String(input.title||"").slice(0,120)}\n小说概要：${String(input.summary||"").slice(0,8000)}\n创作风格：${mergeCreativeStyle(input.genre,input.style).slice(0,8000)}\n故事资料（作者自定标签；尚未揭露的秘密只在章节大纲明确要求时写出）：\n${String(input.story_bible||"").slice(0,Math.floor(budget*.15))}\n${referenceContext?.text||""}`;
+    const context = projectContextText(projectSnapshot??input,budget)+"\n"+(referenceContext?.text||"");
     const instruction = String(input.instruction || "").slice(0,3000);
     const count = Math.min(30,Math.max(1,Number(input.count)||8));
     let prompt = ""; let json = false;
@@ -102,7 +108,7 @@ async function handlePOST(request:Request) {
     else if (kind === "body" && input.selected) {
       const index = chapters.findIndex(c=>c.id===input.selected?.id);
       const memories = referenceContext?"见上方按章节版本选择的前情记忆":chapters.slice(0,index).map((c,i)=>`第${i+1}章已发生事实：${c.synopsis}`).join("\n").slice(-Math.floor(budget*.1));
-      const previous = chapters.slice(Math.max(0,index-3),index).map((c,i)=>`前文第${i+1}章 ${c.title}：${c.synopsis}\n正文末段：${(c.body||"") .slice(-600)}`).join("\n");
+      const previous = chapters.slice(Math.max(0,index-3),index).map((c,i)=>`前文第${Math.max(0,index-3)+i+1}章 ${c.title}：${c.synopsis}\n正文末段：${(c.body||"") .slice(-600)}`).join("\n");
       prompt = `${context}\n全书大纲：\n${outline}\n前文记忆：\n${memories}\n前文参考：\n${previous}\n现在创作「${input.selected.title}」正文，章节概述：${input.selected.synopsis}\n写出完整有场景、动作、对话与细节的小说正文，约2000到3000汉字。遵守大纲但自然展开，避免总结式叙述，不要重复书名或输出说明。附加要求：${instruction}`;
     } else if(kind==="continue"&&input.selected?.body){
       const body=String(input.selected.body);
@@ -164,7 +170,7 @@ async function handlePOST(request:Request) {
       if(prompt.length>budget) return error("必要上下文超过当前预算，请缩小修改范围、精简资料或在模型设置中提高上下文容量");
       if(input.projectId&&referenceContext)referenceId=await saveReferenceRun(env.DB!,input.projectId,referenceChapterId,kind,referenceContext,input.model,prompt);
     }
-    const metadata={runId:referenceId,bodyRevision:undefined as number|undefined,references:referenceContext?{included:referenceContext.included,excluded:referenceContext.excluded,budget}:undefined};
+    const metadata={runId:referenceId,projectRevision:projectSnapshot?Number(projectSnapshot.project_revision):undefined,orderRevision:projectSnapshot?Number(projectSnapshot.order_revision):undefined,outlineRevision:input.selected?.outline_revision,bodyRevision:input.selected?.body_revision,references:referenceContext?{included:referenceContext.included,excluded:referenceContext.excluded,budget}:undefined};
     if(input.projectId&&input.selected?.id&&kind==="extractChapter"){
       const row=await env.DB!.prepare("SELECT body_revision FROM chapters WHERE id=? AND project_id=?").bind(input.selected.id,input.projectId).first<{body_revision:number}>();
       metadata.bodyRevision=input.selected.body_revision??row?.body_revision;
@@ -197,7 +203,7 @@ async function handlePOST(request:Request) {
     }
     const controller = new AbortController(); const timer = setTimeout(()=>controller.abort(),110000);
     let response:Response;
-    try { response = await fetch(url,{method:"POST",headers:{"Content-Type":"application/json",Authorization:`Bearer ${key}`},body:JSON.stringify({model:input.model,messages:[{role:"system",content:"你是专业中文小说编辑与写作助手。严格遵守用户的输出格式要求。"},{role:"user",content:prompt}],temperature:Math.min(1.5,Math.max(0,Number(input.temperature) || 0.8)),max_tokens:["body","bodyRewrite"].includes(kind)?6000:4000,...(useHostedDeepSeek?{thinking:{type:"disabled"}}:{}),...(input.stream?{stream:true}:{})}),signal:controller.signal}); }
+    try { response = await fetch(url,{method:"POST",redirect:"error",headers:{"Content-Type":"application/json",Authorization:`Bearer ${key}`},body:JSON.stringify({model:input.model,messages:[{role:"system",content:"你是专业中文小说编辑与写作助手。严格遵守用户的输出格式要求。"},{role:"user",content:prompt}],temperature:Math.min(1.5,Math.max(0,Number.isFinite(Number(input.temperature))&&input.temperature!=null?Number(input.temperature):0.8)),max_tokens:["body","bodyRewrite"].includes(kind)?6000:4000,...(useHostedDeepSeek?{thinking:{type:"disabled"}}:{}),...(input.stream?{stream:true}:{})}),signal:controller.signal}); }
     catch(e){clearTimeout(timer);throw e;}
     if (!response.ok){clearTimeout(timer);return error(`模型服务返回 ${response.status}。请检查地址、密钥和模型名称。`,502);}
     if(input.stream){

@@ -6,7 +6,7 @@
 
 新建作品后先写概要和核心冲突，再在“作品设定”的故事资料中用 `# 故事主线`、`# 人物` 等标签整理设定，也可以插入默认模板。生成大纲、追加或插入章节、逐章写正文时，AI 会参考这些设定。生成结果在预览中确认后才写入；可停止流式输出，已收到的文字会保留为近期草稿。选中正文片段可扩写、重写、缩写或润色。替换全书大纲、采用 AI 修订等操作会建立可恢复的快照。作品和章节均为软删除，恢复入口暂未提供。
 
-首页 `/` 为公开书城，只显示明确发布且有可读章节的小说。右上角“管理”进入 `/manage`，输入独立管理口令后创作、配置模型和发布；口令用 HttpOnly、Secure、SameSite Cookie 保持 7 天。管理者跨浏览器共用 D1 中的作品，读者无需登录。管理密码固定为 `123456`，不依赖环境变量。
+首页 `/` 为公开书城，只显示明确发布且有可读章节的小说。右上角“管理”进入 `/manage`，输入独立管理口令后创作、配置模型和发布；口令用 HttpOnly、Secure、SameSite Cookie 保持 7 天。管理者跨浏览器共用 D1 中的作品，读者无需登录。管理口令和会话签名密钥必须分别由服务端 Secret 提供。
 
 迁移 `0009_shared_workspace.sql` 将原浏览器工作区中的作品归入共享区，保留章节、正文、版本、AI 草稿和软删除状态。已打开的其他页面刷新后即可看到最新作品；当前不提供多人实时协同编辑。新页面按正文与章纲版本保存，遇到另一页面的较新修改会停止写入并提示合并，避免直接覆盖。
 
@@ -44,7 +44,9 @@
 
 ### 管理口令
 
-管理密码固定为 `123456`，在服务端代码 `lib/admin-auth.ts` 中维护。不需要配置 GitHub 或 Worker 的 `ADMIN_PASSWORD`，原有同名环境变量不再生效。退出管理会清除当前浏览器会话，登录仍按 IP 每 10 分钟限制 8 次尝试。
+管理端必须配置独立的服务端 Secret：`ADMIN_PASSWORD`（至少 12 字符，建议随机长口令）和 `SESSION_SIGNING_KEY`（至少 32 字节、随机且与口令不同）。缺少任一配置、过短或复用密钥时，管理端拒绝登录和访问私有接口，公开书城仍可阅读。
+
+**升级前**先确认实际 Worker / D1 绑定及可用恢复点，设置两项新的 Worker Secret，再通过独立测试实例验证。改密同时轮换签名密钥可撤销所有旧会话；本次签名协议升级也使旧会话失效。不要把 Secret 写入源码、README、构建产物或 CI 日志。退出管理会清除当前浏览器会话，登录仍按 IP 每 10 分钟限制 8 次尝试。
 
 ## 开发
 
@@ -162,7 +164,7 @@ pnpm exec wrangler secret put DEEPSEEK_API_KEY --name novel-studio --config wran
 | `CLOUDFLARE_ACCOUNT_ID` | 目标 Cloudflare 账号 ID。 |
 | `DEEPSEEK_API_KEY`（可选） | 默认 DeepSeek 模型密钥；生产部署后通过标准输入同步为 Worker Secret，不写入代码、构建文件或日志。 |
 
-进入 Actions → Cloudflare CI/CD 可以查看日志或点击 Run workflow 手动发布。PR 只做类型检查、独立构建与部署目标校验；推送到 `main` 或手动运行 `main` 时，在检查成功后执行 D1 迁移与 Worker 部署。只有 Markdown 文档变化不会自动触发；文档更新需要发布时可手动运行。部署并发串行执行，不会中途取消正在执行的迁移。首次运行若提示 GitHub Actions 被禁用，先在仓库中启用 Actions。
+进入 Actions → Cloudflare CI/CD 可以查看日志或点击 Run workflow 手动发布。PR 和推送到 `main` 只做类型检查、离线回归、独立构建与部署目标校验；只有手动运行 `main` 时，在检查成功后执行 D1 迁移与 Worker 部署。运行前必须确认管理 Secret 已配置、目标正确、恢复点可用。只有 Markdown 文档变化不会自动触发；文档更新需要发布时可手动运行。部署并发串行执行，不会中途取消正在执行的迁移。首次运行若提示 GitHub Actions 被禁用，先在仓库中启用 Actions。
 
 部署成功的实际地址在 `Deploy Worker` 步骤日志中。`Sync DeepSeek API key` 步骤会在生产部署后同步 GitHub repository secret `DEEPSEEK_API_KEY`；PR 不读取此密钥。GitHub 未设置或留空时跳过同步，保留 Cloudflare 已有密钥；需要删除已有密钥时请在 Cloudflare 中显式删除。同步失败会使流水线失败，但此前的代码发布可能已完成。更新 GitHub Secret 不会自动触发流水线，请在 Actions 中手动 Run workflow（选择 `main`）或等待下一次代码发布。若同时在 Cloudflare 手动管理同名密钥，下次同步会以 GitHub 中的值覆盖。
 
@@ -179,7 +181,7 @@ pnpm run dev:cloudflare
 
 本地默认入口为 `http://localhost:5173`，以终端实际输出为准。本地 D1 与远程 D1 互相独立，使用 `--local` 不会初始化线上数据库。生产环境使用 Worker 提供或自定义域名配置的 HTTPS 地址。
 
-本地管理密码同样为 `123456`。需要默认模型时，在仓库根目录已被忽略的 `.env.local` 中填写 `DEEPSEEK_API_KEY`。重启开发服务后进入 `/manage`；也可在管理页面填写自定义模型。不要提交本地密钥文件。
+本地开发在已忽略的 `.env.local` 中设置 `ADMIN_PASSWORD` 和独立的 `SESSION_SIGNING_KEY`。需要默认模型时，在仓库根目录已被忽略的 `.env.local` 中填写 `DEEPSEEK_API_KEY`。重启开发服务后进入 `/manage`；也可在管理页面填写自定义模型。不要提交本地密钥文件。
 
 `pnpm run start` 当前启动的是本地 Wrangler 预览，不是通用的 Node.js 生产服务器。当前代码直接导入 `cloudflare:workers` 并使用 D1 API，因此不能原样通过 `next start`、PM2、Nginx 静态托管或通用 Node Docker 镜像部署。若要完全脱离 Cloudflare，需要另外实现 Node 服务端适配、SQLite/PostgreSQL 数据访问层、迁移与 HTTPS/流式代理配置；本仓库暂未提供这条部署路径。
 
@@ -192,3 +194,10 @@ pnpm run dev:cloudflare
 - 不要把公开流量/模型费用限制当作数据备份；生产数据应另行制定 D1 备份与恢复方案。
 
 官方参考：[Cloudflare Vite 配置](https://developers.cloudflare.com/workers/vite-plugin/reference/programmatic-configuration/)、[D1 迁移](https://developers.cloudflare.com/d1/reference/migrations/)、[Wrangler D1 命令](https://developers.cloudflare.com/workers/wrangler/commands/d1/)、[Workers Secrets](https://developers.cloudflare.com/workers/configuration/secrets/)。
+
+### P0 优化分支升级说明（迁移 0014–0016）
+- 0014 只增列和新表，不重建 projects 表。作品设定/章节目录使用独立正整数版本号；旧客户端需要刷新后才能修改。
+- 新快照以轻量清单保存项目和每个条目，正文按章的正文/章纲版本去重写入，恢复时保留章节 ID、推进版本计数并恢复结构化正式设定和有效记忆。旧 JSON 快照仍可打开和恢复；旧格式没有结构化设定历史，不会假称恢复该部分。
+- 0015 增加草稿采用记录。新草稿使用唯一采用编号及确切基线，同一事务内保存原版本、正文及引用关联；重复提交不重复改稿。旧格式草稿仍可阅读、复制、手工合并，但不能无基线覆盖新内容。
+- 0016 将发布事件的新旧正文按章和前后版本分开保存，原历史事件保留。公开阅读仍来自独立发布快照。
+- 生产部署为手动触发；升级前分别核实目标和数据库恢复点、配置两个独立管理 Secret（见上文），使用隔离 D1 验证。所有迁移须先在本地或预发布数据库应用、跑回归测试，再进行生产部署。

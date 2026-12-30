@@ -19,14 +19,14 @@ import ContinuousReader, { ReaderAction, ReaderJump } from "./ContinuousReader";
 import PublicationPanel from "./PublicationPanel";
 import { Chapter, fetchChapterBatch, hasBody } from "@/lib/chapters";
 
-type Project = {id:string;title:string;summary:string;story_bible:string;genre:string;style:string;book_outline:string;tags:string;updated_at:string;};
+type Project = {id:string;title:string;summary:string;story_bible:string;genre:string;style:string;book_outline:string;tags:string;updated_at:string;project_revision:number;order_revision:number;};
 type Snapshot = {id:string;project_id:string;reason:string;created_at:string};
 type SavedDraft = {id:string;project_id:string;kind:string;target_id:string|null;content:string;created_at:string};
 type ModelConfig = {endpoint:string;model:string;key:string;temperature:number;contextWindow:number};
-type Proposal = {kind:"outline"|"append"|"insert"|"rewrite"|"body"|"continue"|"bodyRewrite"|"selection"|"memory"; chapters?:{title:string;synopsis:string}[]; text?:string; target?:string; selection?:string; afterChapterId?:string; insertionOffset?:number; baseBody?:string;runId?:string;complete?:boolean;references?:AIResult["references"]};
+type Proposal = {kind:"outline"|"append"|"insert"|"rewrite"|"body"|"continue"|"bodyRewrite"|"selection"|"memory"; chapters?:{title:string;synopsis:string}[]; text?:string; target?:string; selection?:string; afterChapterId?:string; insertionOffset?:number; baseBody?:string;adoptionId?:string;baseOrderRevision?:number;baseProjectRevision?:number;baseBodyRevision?:number;baseOutlineRevision?:number;start?:number;end?:number;runId?:string;complete?:boolean;references?:AIResult["references"]};
 type ProjectField = "summary"|"story_bible"|"style"|"book_outline";
 type FieldOperation = "generate"|"expand"|"rewrite";
-type FieldProposal = {field:ProjectField;text:string;draft:boolean;selectionStart?:number;selectionEnd?:number;baseText?:string};
+type FieldProposal = {field:ProjectField;text:string;draft:boolean;selectionStart?:number;selectionEnd?:number;baseText?:string;baseProjectRevision?:number};
 const storyTemplate=`# 故事主线
 主角想要什么：
 最大的阻碍：
@@ -115,6 +115,14 @@ export default function Home({onLogout}:{onLogout?:()=>void}={}) {
   const pending=useRef<Record<string,ReturnType<typeof setTimeout>>>({});
   const addChapterPending=useRef(false);
   const pendingPatch=useRef<Record<string,Partial<Chapter>>>({});
+  const pendingBase=useRef<Record<string,{body:number;outline:number}>>({});
+  const [projectRecovery,setProjectRecovery]=useState<{id:string;local:Partial<Project>;remote:Project}|null>(null);
+  const [recovery,setRecovery]=useState<{id:string;local:Partial<Chapter>;remote:Chapter}|null>(null);
+  const projectDrafts=useRef<Record<string,{base:number;patch:Partial<Project>}>>({});
+  const projectSavePending=useRef(false);
+  function stashChapter(id:string){try{localStorage.setItem("novel-backup-"+id,JSON.stringify({version:2,patch:pendingPatch.current[id],base:pendingBase.current[id]}));}catch{setSaveError(true);}}
+  function stashProject(id:string){try{localStorage.setItem("novel-project-backup-"+id,JSON.stringify(projectDrafts.current[id]));}catch{setSaveError(true);}}
+
   const saveRequests=useRef(new Map<string,Promise<boolean>>());
   const savedRevisions=useRef(new Map<string,{body:number;outline:number}>());
   const generationAbort=useRef<AbortController|null>(null);
@@ -143,10 +151,27 @@ export default function Home({onLogout}:{onLogout?:()=>void}={}) {
     try {
       const response=await fetch("/api/workspace?view=catalog",{cache:"no-store"});const data=await response.json() as {error?:string;projects:Project[];chapters:Chapter[];snapshots:Snapshot[];drafts:SavedDraft[]};
       if(!response.ok) throw new Error(data.error);
-      setProjects(data.projects.map(p=>({...p,genre:"",style:mergeCreativeStyle(p.genre,p.style)})));setAllChapters(previous=>data.chapters.map(c=>{
+      setProjects(data.projects.map(p=>{
+        let backup=projectDrafts.current[p.id];
+        if(!backup)try{const raw=JSON.parse(localStorage.getItem("novel-project-backup-"+p.id)||"null");if(raw&&Number.isInteger(raw.base)&&raw.patch)backup=projectDrafts.current[p.id]=raw;}catch{}
+        if(backup){setProjectDirty(true);setSaveError(true);}
+        return {...p,genre:"",style:mergeCreativeStyle(p.genre,p.style),...backup?.patch,...(backup?{project_revision:backup.base}:{})};
+      }));setAllChapters(previous=>data.chapters.map(c=>{
         let backup:Partial<Chapter>={};
-        try{backup=JSON.parse(localStorage.getItem("novel-backup-"+c.id)||"{}") as Partial<Chapter>;}catch{}
-        if(Object.keys(backup).length){pendingPatch.current[c.id]={...backup,...pendingPatch.current[c.id]};setSaveError(true);}
+        if(!pendingPatch.current[c.id])try{
+          const raw=JSON.parse(localStorage.getItem("novel-backup-"+c.id)||"null");
+          if(raw&&typeof raw==="object"){
+            backup=raw.version===2?raw.patch||{}:raw;
+            // Legacy backups have no trusted base. Preserve them but reject
+            // automatic writes until the user compares with the server.
+            if(Object.keys(backup).length){
+              pendingPatch.current[c.id]=backup;
+              pendingBase.current[c.id]=raw.version===2&&raw.base?raw.base:{body:-1,outline:-1};
+              setSaveError(true);
+            }
+          }
+        }catch{}
+        if(!pendingPatch.current[c.id])savedRevisions.current.set(c.id,{body:c.body_revision||1,outline:c.outline_revision||1});
         const old=previous.find(item=>item.id===c.id);
         const cached=old?.updated_at===c.updated_at?{body:old.body,synopsis:old.synopsis,memory:old.memory,body_loaded:old.body_loaded,outline_loaded:old.outline_loaded}:{};
         const patch={...backup,...pendingPatch.current[c.id]};
@@ -209,18 +234,24 @@ export default function Home({onLogout}:{onLogout?:()=>void}={}) {
   useEffect(()=>{setInsertAfterId(chapterId||"__start__");setBodyCursor(null);},[chapterId,projectId]);
   useEffect(()=>()=>{Object.values(pending.current).forEach(clearTimeout);},[]);
   async function post(action:string,fields:Record<string,unknown>={}){
-    const r=await fetch("/api/workspace",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({action,...fields})});
-    const data=await r.json() as {error?:string;id:string;outlineRevision?:number;bodyRevision?:number};if(!r.ok) throw new Error(data.error||"保存失败");return data;
+    const target=projects.find(p=>p.id===(fields.projectId||(action==="deleteProject"?fields.id:projectId)));
+    const orderActions=["addChapter","deleteChapter","reorder","replaceOutline","appendOutline","insertOutline","restoreSnapshot","deleteProject"];
+    const body={action,...(target&&orderActions.includes(action)?{expectedOrderRevision:target.order_revision}:{}),...(target&&["restoreSnapshot","deleteProject"].includes(action)?{expectedProjectRevision:target.project_revision}:{}),...fields};
+    const r=await fetch("/api/workspace",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
+    const data=await r.json() as {error?:string;id:string;outlineRevision?:number;bodyRevision?:number;projectRevision?:number};if(!r.ok) throw new Error(data.error||"保存失败");
+    if(target&&orderActions.includes(action))setProjects(items=>items.map(p=>p.id===target.id?{...p,order_revision:Number(body.expectedOrderRevision)+1}:p));
+    return data;
   }
   async function flushChapter(id:string):Promise<boolean>{
     clearTimeout(pending.current[id]);
     const active=saveRequests.current.get(id);
     if(active){if(!await active)return false;return flushChapter(id);}
     const values=pendingPatch.current[id];if(!values)return true;
+    const base=pendingBase.current[id];if(!base){setSaveError(true);return false;}
     setSaving(true);
     const request=(async()=>{
-      try{const result=await post("updateChapter",{id,...values,...(values.body!==undefined?{expectedBodyRevision:Math.max(savedRevisions.current.get(id)?.body||0,chapterRows.current.find(c=>c.id===id)?.body_revision||1)}:{}),...(values.title!==undefined||values.synopsis!==undefined?{expectedOutlineRevision:Math.max(savedRevisions.current.get(id)?.outline||0,chapterRows.current.find(c=>c.id===id)?.outline_revision||1)}:{})});if(pendingPatch.current[id]===values){delete pendingPatch.current[id];localStorage.removeItem("novel-backup-"+id);}savedRevisions.current.set(id,{body:result.bodyRevision||chapterRows.current.find(c=>c.id===id)?.body_revision||1,outline:result.outlineRevision||chapterRows.current.find(c=>c.id===id)?.outline_revision||1});if(result.bodyRevision)setAllChapters(items=>items.map(c=>c.id===id?{...c,body_revision:result.bodyRevision!,memory_revision:values.body!==undefined?0:c.memory_revision}:c));if(result.outlineRevision)setAllChapters(items=>items.map(c=>c.id===id?{...c,outline_revision:result.outlineRevision!}:c));setSaveError(false);setSavedAt(new Date().toLocaleTimeString("zh-CN"));if(values.body!==undefined)setLongformRefresh(n=>n+1);return true;}
-      catch(e){setSaveError(true);localStorage.setItem("novel-backup-"+id,JSON.stringify(pendingPatch.current[id]||values));toast.error(e instanceof Error?e.message:"保存失败，草稿已暂存在此浏览器");return false;}
+      try{const result=await post("updateChapter",{id,...values,...(values.body!==undefined?{expectedBodyRevision:base.body}:{}),...(values.title!==undefined||values.synopsis!==undefined?{expectedOutlineRevision:base.outline}:{})});if(pendingPatch.current[id]===values){delete pendingPatch.current[id];delete pendingBase.current[id];localStorage.removeItem("novel-backup-"+id);}savedRevisions.current.set(id,{body:result.bodyRevision||base.body,outline:result.outlineRevision||base.outline});if(pendingPatch.current[id]){pendingBase.current[id]=savedRevisions.current.get(id)!;stashChapter(id);}if(result.bodyRevision)setAllChapters(items=>items.map(c=>c.id===id?{...c,body_revision:result.bodyRevision!,memory_revision:values.body!==undefined?0:c.memory_revision}:c));if(result.outlineRevision)setAllChapters(items=>items.map(c=>c.id===id?{...c,outline_revision:result.outlineRevision!}:c));setSaveError(false);setSavedAt(new Date().toLocaleTimeString("zh-CN"));if(values.body!==undefined)setLongformRefresh(n=>n+1);return true;}
+      catch(e){setSaveError(true);stashChapter(id);toast.error(e instanceof Error?e.message:"保存失败，草稿已暂存在此浏览器");return false;}
       finally{saveRequests.current.delete(id);setSaving(saveRequests.current.size>0);}
     })();
     saveRequests.current.set(id,request);
@@ -228,16 +259,34 @@ export default function Home({onLogout}:{onLogout?:()=>void}={}) {
     return pendingPatch.current[id]?flushChapter(id):true;
   }
   async function flushAllChapters(){for(const id of Object.keys(pendingPatch.current))if(!await flushChapter(id))return false;return true;}
+  function rememberChapterPatch(id:string,patch:Partial<Chapter>){
+    if(!pendingBase.current[id]){
+      const c=chapterRows.current.find(row=>row.id===id);
+      const saved=savedRevisions.current.get(id);
+      pendingBase.current[id]={body:saved?.body??c?.body_revision??-1,outline:saved?.outline??c?.outline_revision??-1};
+    }
+    pendingPatch.current[id]={...pendingPatch.current[id],...patch};stashChapter(id);
+  }
+  async function compareRecovery(id:string){
+    const c=chapterRows.current.find(row=>row.id===id);if(!c||saveRequests.current.has(id))return;
+    try{const old=JSON.parse(localStorage.getItem("novel-recovery-"+id)||"null");const local=pendingPatch.current[id]||old?.patch;if(!local)return;const [remote]=await fetchChapterBatch(c.project_id,[id],"body");setRecovery({id,local:{...local},remote});}
+    catch(e){toast.error(e instanceof Error?e.message:"读取服务器版本失败");}
+  }
+  function keepRecoveryAndReload(){
+    if(!recovery||saveRequests.current.has(recovery.id))return;
+    // Explicitly preserve the conflicting draft separately before rebasing.
+    try{if(pendingPatch.current[recovery.id]){const value=JSON.stringify({patch:pendingPatch.current[recovery.id],base:pendingBase.current[recovery.id],savedAt:new Date().toISOString()});localStorage.setItem("novel-recovery-"+recovery.id+"-"+Date.now(),value);localStorage.setItem("novel-recovery-"+recovery.id,value);}}
+    catch{toast.error("无法保存本地恢复副本，请先复制草稿");return;}
+    clearTimeout(pending.current[recovery.id]);delete pendingPatch.current[recovery.id];delete pendingBase.current[recovery.id];localStorage.removeItem("novel-backup-"+recovery.id);
+    savedRevisions.current.set(recovery.id,{body:recovery.remote.body_revision||1,outline:recovery.remote.outline_revision||1});
+    setAllChapters(items=>items.map(c=>c.id===recovery.id?recovery.remote:c));
+    toast.success("已读取服务器版本，本地恢复草稿仍保留在对照窗口");
+  }
   function updateChapter(id:string,patch:Partial<Chapter>){
     setAllChapters(items=>items.map(c=>c.id===id?{...c,...patch,...(typeof patch.body==="string"?{body_length:patch.body.length}: {})}:c));
-    pendingPatch.current[id]={...pendingPatch.current[id],...patch};
+    rememberChapterPatch(id,patch);
     clearTimeout(pending.current[id]);
     pending.current[id]=setTimeout(()=>{void flushChapter(id);},650);
-  }
-  async function persistChapter(id:string,patch:Partial<Chapter>){
-    pendingPatch.current[id]={...pendingPatch.current[id],...patch};
-    if(!await flushChapter(id))return false;
-    setAllChapters(items=>items.map(c=>c.id===id?{...c,...patch}:c));await load();return true;
   }
   async function createProject(){
     try {const result=await post("createProject",{title:draftTitle.trim()||"未命名小说",summary:draftSummary,style:draftStyle,story_bible:draftStoryBible});await load();setProjectId(result.id);setChapterId("");setNewOpen(false);setDraftTitle("");setDraftSummary("");setDraftStyle("");setDraftStoryBible("");localStorage.removeItem("novel-new-draft");toast.success("作品已创建");}
@@ -283,14 +332,45 @@ export default function Home({onLogout}:{onLogout?:()=>void}={}) {
     catch(e){if(streamingRef.current)setReviewText(streamingRef.current);toast.error(e instanceof Error?e.message:"检查失败");}
     finally{setReviewBusy(false);generationAbort.current=null;}
   }
+  function editProject(patch:Partial<Project>){
+    if(!project)return;
+    const existing=projectDrafts.current[project.id];
+    projectDrafts.current[project.id]={base:existing?.base??project.project_revision,patch:{...existing?.patch,...patch}};
+    stashProject(project.id);setProjectDirty(true);
+    setProjects(items=>items.map(p=>p.id===project.id?{...p,...patch}:p));
+  }
+  async function compareProjectRecovery(){
+    if(!project||projectSavePending.current)return;
+    try{const saved=projectDrafts.current[project.id]||JSON.parse(localStorage.getItem("novel-project-recovery-"+project.id)||"null");if(!saved?.patch){toast("没有本地设定恢复稿");return;}
+      const data=await (await fetch("/api/workspace?view=catalog",{cache:"no-store"})).json() as {projects?:Project[]};const remote=data.projects?.find(p=>p.id===project.id);if(!remote)throw new Error("无法读取服务器作品");
+      setProjectRecovery({id:project.id,local:saved.patch,remote});
+    }catch(e){toast.error(e instanceof Error?e.message:"读取服务器设定失败");}
+  }
+  function preserveProjectRecovery(){
+    if(!projectRecovery||projectSavePending.current)return;
+    const id=projectRecovery.id,draft=projectDrafts.current[id];
+    try{if(draft){const value=JSON.stringify(draft);localStorage.setItem("novel-project-recovery-"+id+"-"+Date.now(),value);localStorage.setItem("novel-project-recovery-"+id,value);}localStorage.removeItem("novel-project-backup-"+id);}
+    catch{toast.error("未能保留恢复副本，请先复制本地内容");return;}
+    delete projectDrafts.current[id];setProjects(items=>items.map(p=>p.id===id?{...projectRecovery.remote,genre:"",style:mergeCreativeStyle(projectRecovery.remote.genre,projectRecovery.remote.style)}:p));
+    setProjectDirty(false);toast.success("已读取服务器设定，本地内容仍保留在对照窗口");
+  }
   async function saveProject(patch:Partial<Project>){
-    if(!project)return;setProjects(items=>items.map(p=>p.id===project.id?{...p,...patch}:p));
-    try{await post("updateProject",{...project,...patch,id:project.id});setProjectDirty(false);setSaveError(false);setSavedAt(new Date().toLocaleTimeString("zh-CN"));setLongformRefresh(n=>n+1);await load();toast.success("设定已保存");return true;}
-    catch(e){setSaveError(true);toast.error(e instanceof Error?e.message:"保存失败");return false;}
+    if(!project||projectSavePending.current)return false;
+    const id=project.id,snapshot=projectDrafts.current[id],base=snapshot?.base??project.project_revision;
+    projectSavePending.current=true;
+    try{
+      const result=await post("updateProject",{...project,...patch,id,expectedProjectRevision:base});
+      if(projectDrafts.current[id]===snapshot){delete projectDrafts.current[id];localStorage.removeItem("novel-project-backup-"+id);setProjectDirty(false);}
+      else if(projectDrafts.current[id]){projectDrafts.current[id].base=result.projectRevision||base+1;stashProject(id);}
+      setProjects(items=>items.map(p=>p.id===id?{...p,project_revision:result.projectRevision||base+1}:p));
+      setSaveError(false);setSavedAt(new Date().toLocaleTimeString("zh-CN"));setLongformRefresh(n=>n+1);await load();toast.success("设定已保存");return true;
+    }catch(e){setSaveError(true);if(!snapshot){projectDrafts.current[id]={base,patch};stashProject(id);}toast.error(e instanceof Error?e.message:"保存失败");return false;}
+    finally{projectSavePending.current=false;}
   }
   async function generateProjectField(field:ProjectField,operation:FieldOperation,draft=false){
     if((!project&&!draft)||fieldBusy||auxPending.current)return;
     if(!model.endpoint||!model.model){toast.error("请先配置模型");return;}
+    if(!draft&&projectDirty&&project&&!await saveProject(project))return;
     setFieldBusy(field);setFieldBusyDraft(draft);setFieldProposal(null);
     const source=draft?{title:draftTitle,summary:draftSummary,story_bible:draftStoryBible,genre:"",style:draftStyle,book_outline:""}:project!;
     const fieldSelection=field==="book_outline"?outlineSelection:bibleSelection;
@@ -299,7 +379,7 @@ export default function Home({onLogout}:{onLogout?:()=>void}={}) {
     try{
       const {result}=await streamRequest({kind:"projectField",field,operation,...model,projectId:draft?undefined:project?.id,title:source.title,summary:source.summary,story_bible:source.story_bible,genre:source.genre,style:source.style,book_outline:source.book_outline,chapters:draft?[]:chapters,instruction:fieldInstruction,fieldSelection:selected?.text||""});
       if(!result?.text?.trim())throw new Error("模型没有返回内容");
-      const next={field,text:result.text.trim(),draft,selectionStart:selected?.start,selectionEnd:selected?.end,baseText:field==="story_bible"?source.story_bible:field==="style"?source.style:field==="book_outline"?source.book_outline:undefined};
+      const next={field,text:result.text.trim(),draft,selectionStart:selected?.start,selectionEnd:selected?.end,baseText:source[field],baseProjectRevision:result.projectRevision};
       setFieldProposal(next);
       if(!draft)await retainDraft(field,JSON.stringify(next));
     }catch(e){if(streamingRef.current){const partial={field,text:streamingRef.current,draft,selectionStart:selected?.start,selectionEnd:selected?.end,baseText:field==="story_bible"?source.story_bible:field==="style"?source.style:field==="book_outline"?source.book_outline:undefined};setFieldProposal(partial);if(!draft)await retainDraft(field,JSON.stringify(partial));}toast.error(e instanceof Error?e.message:"生成中断，已保留收到的内容");}
@@ -318,6 +398,8 @@ export default function Home({onLogout}:{onLogout?:()=>void}={}) {
       return;
     }
     if(!project)return;
+    if(fieldProposal.baseProjectRevision!==undefined&&fieldProposal.baseProjectRevision!==project.project_revision){toast.error("作品设定版本已变化，请重新生成或手动合并");return;}
+    if(fieldProposal.field==="summary"&&fieldProposal.baseText!==undefined&&project.summary!==fieldProposal.baseText){toast.error("概要已经修改，请重新生成草稿");return;}
     if(fieldProposal.field==="book_outline"&&fieldProposal.baseText!==undefined&&project.book_outline!==fieldProposal.baseText){toast.error("全书大纲已经修改，请重新生成草稿");return;}
     if(fieldProposal.field==="story_bible"&&fieldProposal.baseText!==undefined&&project.story_bible!==fieldProposal.baseText){toast.error("故事资料已经修改，请重新生成草稿");return;}
     if(fieldProposal.field==="style"&&fieldProposal.baseText!==undefined&&project.style!==fieldProposal.baseText){toast.error("创作风格已经修改，请重新生成草稿");return;}
@@ -327,7 +409,7 @@ export default function Home({onLogout}:{onLogout?:()=>void}={}) {
     const next={...project,[fieldProposal.field]:value};
     setFieldBusy(fieldProposal.field);
     try{
-      await post("updateProject",next);
+      await post("updateProject",{...next,expectedProjectRevision:project.project_revision});
       setProjects(items=>items.map(p=>p.id===project.id?next:p));
       await load();
       setFieldProposal(null);setProjectDirty(false);setLongformRefresh(n=>n+1);
@@ -383,7 +465,7 @@ export default function Home({onLogout}:{onLogout?:()=>void}={}) {
     if(reorderPending.current)throw new Error("请等待章节移动完成，再使用 AI");
     if(payload.projectId&&!await flushAllChapters())throw new Error("请先保存章节，再使用 AI");
     const controller=new AbortController();generationAbort.current=controller;streamingRef.current="";followStream.current=true;setStreaming("");
-    const response=await fetch("/api/generate",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({...payload,...(payload.projectId?{chapters:[],selected:payload.selected?{id:(payload.selected as Chapter).id}:undefined}:{}),stream:true}),signal:controller.signal});
+    const response=await fetch("/api/generate",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({...payload,...(payload.projectId?{chapters:[],selected:payload.selected?{id:(payload.selected as Chapter).id}:undefined,expectedBodyRevision:(payload.selected as Chapter|undefined)?.body_revision,expectedOutlineRevision:(payload.selected as Chapter|undefined)?.outline_revision}:{}),stream:true}),signal:controller.signal});
     if(!response.ok){const result=await response.json() as {error?:string};throw new Error(result.error||"模型调用失败");}
     if(!response.body)throw new Error("模型没有返回流式内容");
     const reader=response.body.getReader(),decoder=new TextDecoder();
@@ -433,8 +515,11 @@ export default function Home({onLogout}:{onLogout?:()=>void}={}) {
       const {result}=await streamRequest(payload);
       if(!result)throw new Error("生成中断");
       if(kind==="test")toast.success("连接成功");
-      else {setProposal({kind,chapters:result.chapters,text:result.text,target:chapter?.id,selection,afterChapterId,insertionOffset,baseBody:chapter?.body,runId:result.runId,complete:true,references:result.references});await retainDraft(kind,kind==="selection"?JSON.stringify({text:result.text,selection,start:selectionStart,end:selectionEnd,baseBody:chapter?.body,runId:result.runId}):["body","continue","bodyRewrite","insert","memory","outline","append","rewrite"].includes(kind)?JSON.stringify({text:result.text,chapters:result.chapters,afterChapterId,insertionOffset,baseBody:chapter?.body,runId:result.runId}):result.text||JSON.stringify(result.chapters),chapter?.id);toast.success("已生成草稿，请确认后采用");}
-    }catch(e){if(streamingRef.current&&kind!=="test"){setProposal({kind,text:streamingRef.current,target:target?.id,selection,afterChapterId:requestedAfter??(insertAfterId==="__start__"?"":insertAfterId),insertionOffset:requestedTarget?target?.body.length:bodyCursor??target?.body.length,baseBody:target?.body});await retainDraft(kind,streamingRef.current,target?.id);}if((e as Error).name==="AbortError")toast("已停止，已收到的文字留在预览中");else toast.error(e instanceof Error?e.message:"生成失败");}
+      else {
+        const next:Proposal={kind,adoptionId:crypto.randomUUID(),chapters:result.chapters,text:result.text,target:chapter?.id,selection,afterChapterId,insertionOffset,baseBody:chapter?.body,baseBodyRevision:result.bodyRevision??chapter?.body_revision,baseOutlineRevision:result.outlineRevision??chapter?.outline_revision,baseProjectRevision:result.projectRevision??project.project_revision,baseOrderRevision:result.orderRevision??project.order_revision,start:selectionStart,end:selectionEnd,runId:result.runId,complete:true,references:result.references};
+        setProposal(next);await retainDraft(kind,JSON.stringify(next),chapter?.id);toast.success("已生成草稿，请确认后采用");
+      }
+    }catch(e){if(streamingRef.current&&kind!=="test"){const partial:Proposal={kind,adoptionId:crypto.randomUUID(),text:streamingRef.current,target:target?.id,selection,start:selectionStart,end:selectionEnd,afterChapterId:requestedAfter??(insertAfterId==="__start__"?"":insertAfterId),insertionOffset:requestedTarget?target?.body.length:bodyCursor??target?.body.length,baseBody:target?.body,baseBodyRevision:target?.body_revision,baseOutlineRevision:target?.outline_revision,baseProjectRevision:project.project_revision,baseOrderRevision:project.order_revision,complete:false};setProposal(partial);await retainDraft(kind,JSON.stringify(partial),target?.id);}if((e as Error).name==="AbortError")toast("已停止，已收到的文字留在预览中");else toast.error(e instanceof Error?e.message:"生成失败");}
     finally{setBusy(false);setGenerationKind(null);generationPending.current=false;generationAbort.current=null;}
   }
   async function beforeLongform(){
@@ -476,7 +561,7 @@ export default function Home({onLogout}:{onLogout?:()=>void}={}) {
   function proposedBody(){
     if(!proposal?.text)return "";
     if(proposal.kind==="continue"){const base=proposal.baseBody||"";const offset=proposal.insertionOffset??base.length;return base.slice(0,offset)+proposal.text+base.slice(offset);}
-    if(proposal.kind==="selection"){const base=proposal.baseBody||chapters.find(c=>c.id===proposal.target)?.body||"";return base.slice(0,selectionStart)+proposal.text+base.slice(selectionEnd);}
+    if(proposal.kind==="selection"){const base=proposal.baseBody||chapters.find(c=>c.id===proposal.target)?.body||"";return base.slice(0,proposal.start??selectionStart)+proposal.text+base.slice(proposal.end??selectionEnd);}
     return proposal.text;
   }
   async function previewReferences(){
@@ -496,31 +581,37 @@ export default function Home({onLogout}:{onLogout?:()=>void}={}) {
       if(!await flushAllChapters())return;
       const chapterKinds=["rewrite","body","continue","bodyRewrite","selection","memory"];
       const proposalTarget=proposal.target&&chapterKinds.includes(proposal.kind)?(await fetchChapterBatch(projectId,[proposal.target],"body"))[0]:undefined;
-      if(["rewrite","body","continue","bodyRewrite","selection","memory"].includes(proposal.kind))await post("snapshotProject",{projectId,reason:"采用 AI 草稿前"});
+      if(proposalTarget&&((proposal.baseBodyRevision!==undefined&&proposalTarget.body_revision!==proposal.baseBodyRevision)||(proposal.baseOutlineRevision!==undefined&&proposalTarget.outline_revision!==proposal.baseOutlineRevision)))throw new Error("草稿生成依据的章节版本已变化，请先对比或重新生成");
+      const chapterAdoption=async(id:string,patch:Partial<Chapter>)=>{
+        if(!proposal.adoptionId||proposal.baseBodyRevision===undefined||proposal.baseOutlineRevision===undefined||proposal.baseProjectRevision===undefined||proposal.baseOrderRevision===undefined)throw new Error("旧格式草稿缺少原始版本，请复制草稿手动合并或重新生成");
+        await post("adoptChapter",{projectId,id,...patch,adoptionId:proposal.adoptionId,runId:proposal.runId,expectedBodyRevision:proposal.baseBodyRevision,expectedOutlineRevision:proposal.baseOutlineRevision,expectedProjectRevision:proposal.baseProjectRevision,expectedOrderRevision:proposal.baseOrderRevision});
+        await load();return true;
+      };
       if(proposal.kind==="rewrite"&&proposal.target&&proposal.chapters?.[0]){
-        if(!await persistChapter(proposal.target,proposal.chapters[0]))return;
+        if(!await chapterAdoption(proposal.target,proposal.chapters[0]))return;
       }else if(proposal.kind==="body"&&proposal.target&&proposal.text){
         if(proposal.baseBody!==undefined&&proposalTarget?.body!==proposal.baseBody)throw new Error("正文已变化，请重新生成或合并草稿");
         if(proposalTarget?.body&&!window.confirm("生成正文将覆盖这一章现有正文。已创建可恢复版本，确定采用吗？"))return;
-        if(!await persistChapter(proposal.target,{body:proposal.text,body_outline_revision:-1}))return;setMode("body");
+        if(!await chapterAdoption(proposal.target,{body:proposal.text,body_outline_revision:-1}))return;setMode("body");
       }else if((proposal.kind==="continue"||proposal.kind==="bodyRewrite")&&proposal.target&&proposal.text){
         const target=proposalTarget;
         if(!target||target.body!==proposal.baseBody)throw new Error("正文已变化，请重新生成草稿");
         const offset=proposal.insertionOffset??target.body.length;
         const next=proposal.kind==="continue"?target.body.slice(0,offset)+proposal.text+target.body.slice(offset):proposal.text;
-        if(!await persistChapter(target.id,{body:next,body_outline_revision:-1}))return;setMode("body");
+        if(!await chapterAdoption(target.id,{body:next,body_outline_revision:-1}))return;setMode("body");
       }else if(proposal.kind==="memory"&&proposal.target&&proposal.text){
-        if(!await persistChapter(proposal.target,{memory:proposal.text}))return;
+        if(!await chapterAdoption(proposal.target,{memory:proposal.text}))return;
       }else if(proposal.kind==="selection"&&proposal.target&&proposal.text){
         const target=proposalTarget;
-        if(!target||target.body.slice(selectionStart,selectionEnd)!==proposal.selection)throw new Error("正文已变化，请重新选择片段");
-        if(!await persistChapter(target.id,{body:target.body.slice(0,selectionStart)+proposal.text+target.body.slice(selectionEnd)}))return;
+        const start=proposal.start??selectionStart,end=proposal.end??selectionEnd;
+        if(!target||target.body!==proposal.baseBody||target.body.slice(start,end)!==proposal.selection)throw new Error("正文已变化，请重新选择片段");
+        if(!await chapterAdoption(target.id,{body:target.body.slice(0,start)+proposal.text+target.body.slice(end)}))return;
       }else if(proposal.chapters?.length){
         if(proposal.kind==="outline"&&chapters.length){
           if(!window.confirm("采用新大纲会替换当前章节与正文。旧稿会保存为可恢复的版本，确定继续吗？"))return;
         }
         if(!await flushAllChapters())return;
-        const result=await post(proposal.kind==="append"?"appendOutline":proposal.kind==="insert"?"insertOutline":"replaceOutline",{projectId,chapters:proposal.chapters,afterChapterId:proposal.afterChapterId||""});
+        const result=await post(proposal.kind==="append"?"appendOutline":proposal.kind==="insert"?"insertOutline":"replaceOutline",{projectId,chapters:proposal.chapters,afterChapterId:proposal.afterChapterId||"",expectedOrderRevision:proposal.baseOrderRevision??project.order_revision});
         await load();if(result.id){setChapterId(result.id);setReadingChapterId(result.id);setMode("outline");setReaderJump({id:result.id,token:Date.now(),mode:"outline"});setView("read");}
       }
       if(proposal.target&&chapterKinds.includes(proposal.kind)){setChapterId(proposal.target);setReadingChapterId(proposal.target);setReaderJump({id:proposal.target,token:Date.now(),mode:["body","continue","bodyRewrite","selection"].includes(proposal.kind)?"body":mode});}
@@ -565,6 +656,8 @@ export default function Home({onLogout}:{onLogout?:()=>void}={}) {
       <Dialog open={settingsOpen} onOpenChange={setSettingsOpen}><Button variant="outline" size="sm" onClick={()=>setSettingsOpen(true)}><Settings2 size={16}/> 模型配置</Button><DialogContent className="settings-dialog"><DialogHeader><DialogTitle>自定义模型</DialogTitle></DialogHeader><p className="dialog-note">已配置 DeepSeek 默认模型。切换到其他兼容接口时，可在下方填写地址、模型和密钥；自定义密钥只在当前页面使用。</p><div className="field"><Label htmlFor="endpoint">接口地址</Label><Input id="endpoint" placeholder="https://example.com/v1/chat/completions" value={model.endpoint} onChange={e=>setModel({...model,endpoint:e.target.value})}/></div><div className="field"><Label htmlFor="model">模型名称</Label><Input id="model" placeholder="填写服务商提供的模型 ID" value={model.model} onChange={e=>setModel({...model,model:e.target.value})}/></div><div className="field"><Label htmlFor="key">API 密钥</Label><Input id="key" type="password" autoComplete="off" placeholder="默认 DeepSeek 留空；自定义模型请填写" value={model.key} onChange={e=>setModel({...model,key:e.target.value})}/></div><div className="field"><Label htmlFor="context-window">模型上下文容量（tokens）</Label><Input id="context-window" type="number" min={12000} max={128000} value={model.contextWindow} onChange={e=>setModel({...model,contextWindow:Number(e.target.value)})}/><small>按服务商实际容量填写；系统预留输出与余量，超出必要预算时会提示缩小范围。</small></div><div className="field"><Label htmlFor="temp">创造性 · {model.temperature.toFixed(1)}</Label><input id="temp" type="range" min="0" max="1.5" step="0.1" value={model.temperature} onChange={e=>setModel({...model,temperature:Number(e.target.value)})}/></div><div className="dialog-actions"><Button variant="outline" onClick={()=>void generate("test")} disabled={busy||!project}>测试连接</Button><Button onClick={()=>setSettingsOpen(false)}>完成</Button></div></DialogContent></Dialog>
       </div></header>
     <Dialog open={showHistory} onOpenChange={setShowHistory}><DialogContent className="settings-dialog"><DialogHeader><DialogTitle>版本与生成草稿</DialogTitle></DialogHeader>
+      {chapter&&(pendingPatch.current[chapter.id]||recovery?.id===chapter.id||typeof window!=="undefined"&&localStorage.getItem("novel-recovery-"+chapter.id))&&<section><strong>本地未确认草稿</strong><Button variant="outline" size="sm" onClick={()=>void compareRecovery(chapter.id)}>对比服务器版本</Button></section>}
+      {recovery&&<section><strong>恢复对照 · 当前服务器与本地草稿</strong><RevisionCompare oldText={recovery.remote.body} newText={recovery.local.body??JSON.stringify(recovery.local,null,2)}/><Button size="sm" variant="outline" onClick={keepRecoveryAndReload}>保留本地副本，读取服务器版</Button><Button size="sm" variant="outline" onClick={()=>setRecovery(null)}>关闭对照</Button></section>}
       <h3 className="history-heading">可恢复版本</h3>{snapshots.filter(s=>s.project_id===projectId).map(s=><div className="history-item" key={s.id}><span>{s.reason}<small>{new Date(s.created_at).toLocaleString("zh-CN")}</small></span><Button variant="outline" size="sm" onClick={async()=>{if(!window.confirm("将整部作品恢复到这个版本？当前状态会先自动备份。"))return;if(!await flushAllChapters())return;await post("restoreSnapshot",{id:s.id});await load();setChapterId("");setShowHistory(false);toast.success("已恢复版本");}}>恢复</Button></div>)}
       <h3 className="history-heading">近期 AI 草稿</h3>{drafts.filter(d=>d.project_id===projectId).map(d=><div className="history-item" key={d.id}><span>{d.kind}<small>{new Date(d.created_at).toLocaleString("zh-CN")}</small></span><Button variant="outline" size="sm" onClick={()=>{
         if(d.kind==="reviewSettings"){setReviewText(d.content);setStoryOpen(true);}
@@ -572,8 +665,8 @@ export default function Home({onLogout}:{onLogout?:()=>void}={}) {
           let saved:FieldProposal|undefined;try{const parsed=JSON.parse(d.content) as FieldProposal;if(parsed?.field===d.kind&&typeof parsed.text==="string")saved=parsed;}catch{}
           setFieldProposal(saved||{field:d.kind,text:d.content,draft:false});setStoryOpen(true);
         }else{let cs;try{cs=JSON.parse(d.content);}catch{}
-          if(d.kind==="selection"&&cs&&typeof cs==="object"&&!Array.isArray(cs)){setSelectionStart(cs.start||0);setSelectionEnd(cs.end||0);setProposal({kind:"selection",target:d.target_id||undefined,text:cs.text,selection:cs.selection,baseBody:cs.baseBody,runId:cs.runId});}
-          else if(["body","memory","outline","append","rewrite","continue","bodyRewrite","insert"].includes(d.kind)&&cs&&typeof cs==="object"&&!Array.isArray(cs)){setProposal({kind:d.kind as Proposal["kind"],target:d.target_id||undefined,text:cs.text,chapters:cs.chapters,afterChapterId:cs.afterChapterId,insertionOffset:cs.insertionOffset,baseBody:cs.baseBody,runId:cs.runId});}
+          if(d.kind==="selection"&&cs&&typeof cs==="object"&&!Array.isArray(cs)){setSelectionStart(cs.start||0);setSelectionEnd(cs.end||0);setProposal({kind:"selection",target:d.target_id||undefined,text:cs.text,selection:cs.selection,adoptionId:cs.adoptionId,baseBody:cs.baseBody,baseBodyRevision:cs.baseBodyRevision,baseOutlineRevision:cs.baseOutlineRevision,baseProjectRevision:cs.baseProjectRevision,baseOrderRevision:cs.baseOrderRevision,start:cs.start,end:cs.end,runId:cs.runId,complete:cs.complete,references:cs.references});}
+          else if(["body","memory","outline","append","rewrite","continue","bodyRewrite","insert"].includes(d.kind)&&cs&&typeof cs==="object"&&!Array.isArray(cs)){setProposal({kind:d.kind as Proposal["kind"],target:d.target_id||undefined,text:cs.text,chapters:cs.chapters,afterChapterId:cs.afterChapterId,insertionOffset:cs.insertionOffset,adoptionId:cs.adoptionId,baseBody:cs.baseBody,baseBodyRevision:cs.baseBodyRevision,baseOutlineRevision:cs.baseOutlineRevision,baseProjectRevision:cs.baseProjectRevision,baseOrderRevision:cs.baseOrderRevision,start:cs.start,end:cs.end,runId:cs.runId,complete:cs.complete,references:cs.references});}
           else if(["outline","append","rewrite","body","memory"].includes(d.kind))setProposal({kind:d.kind as Proposal["kind"],target:d.target_id||undefined,text:Array.isArray(cs)?undefined:d.content,chapters:Array.isArray(cs)?cs:undefined});
           else toast("旧格式草稿可在此前的版本中查看");
         }setShowHistory(false);
@@ -620,15 +713,15 @@ export default function Home({onLogout}:{onLogout?:()=>void}={}) {
         </DialogContent>
       </Dialog>
       <main className={`main-area ${view==="read"?"reading-mode":""}`}><div className="main-top"><button className="icon-button sidebar-toggle" title="章节目录" aria-label="展开或收起章节目录" aria-controls="chapter-directory" aria-expanded={sidebar} onClick={()=>setSidebar(!sidebar)}>{sidebar?<PanelLeftClose size={20}/>:<PanelLeftOpen size={20}/>}<span className="directory-button-label">章节目录</span></button><div className="breadcrumb">{project?.title||"新作品"}<span>/</span>{(view==="read"?readingChapter:chapter)?.title||"大纲"}</div>{project&&<><Button className="version-button" variant="ghost" size="sm" onClick={()=>setShowHistory(true)}>版本</Button></>}{project&&<Dialog open={storyOpen} onOpenChange={async open=>{if(!open&&projectDirty){if(!await saveProject(project||{}))return;}setStoryOpen(open);}}><Button className="story-settings-button" variant="ghost" size="sm" onClick={()=>{setStoryOpen(true);}}>作品设定 <ArrowRight size={14}/></Button><DialogContent className="settings-dialog character-dialog"><DialogHeader><DialogTitle>作品设定</DialogTitle></DialogHeader>
-        <div className="field"><Label htmlFor="story-title">书名</Label><Input id="story-title" value={project.title} onChange={e=>{setProjectDirty(true);setProjects(items=>items.map(p=>p.id===project.id?{...p,title:e.target.value}:p));}}/></div>
-        <div className="field"><Label htmlFor="story-summary">小说概要</Label><Textarea id="story-summary" rows={4} value={project.summary} onChange={e=>{setProjectDirty(true);setProjects(items=>items.map(p=>p.id===project.id?{...p,summary:e.target.value}:p));}} placeholder="概括故事主线、人物和吸引读者的悬念……"/></div>{projectFieldActions("summary")}
-        <div className="field"><Label htmlFor="story-style">创作风格</Label><Textarea id="story-style" className="creative-style-editor" rows={4} maxLength={8000} disabled={!!fieldBusy} value={project.style} onChange={e=>{setProjectDirty(true);setProjects(items=>items.map(p=>p.id===project.id?{...p,genre:"",style:e.target.value}:p));}} placeholder="自由填写题材、叙事视角、语言风格、节奏和希望避免的写法……"/></div>
-        {!project.style.trim()&&<Button className="style-template-button" variant="outline" size="sm" disabled={!!fieldBusy} onClick={()=>{setProjectDirty(true);setProjects(items=>items.map(p=>p.id===project.id?{...p,genre:"",style:creativeStyleTemplate}:p));}}>插入风格模板</Button>}{projectFieldActions("style")}
-        <div className="field"><Label htmlFor="book-outline">全书大纲</Label><Textarea id="book-outline" rows={6} maxLength={16000} value={project.book_outline||""} onSelect={e=>{const el=e.currentTarget;setOutlineSelection({start:el.selectionStart,end:el.selectionEnd,text:el.value.slice(el.selectionStart,el.selectionEnd)});}} onChange={e=>{setOutlineSelection({start:0,end:0,text:""});setProjectDirty(true);setProjects(items=>items.map(p=>p.id===project.id?{...p,book_outline:e.target.value}:p));}} placeholder="整体开端、冲突、关键转折、人物成长与结局方向；下方章节概述是每章章纲。"/></div>{projectFieldActions("book_outline")}
-        <div className="field"><Label htmlFor="project-tags">作品标签</Label><Input id="project-tags" maxLength={1000} value={project.tags||""} placeholder="用逗号分隔，例如：连载中，悬疑" onChange={e=>{setProjectDirty(true);setProjects(items=>items.map(p=>p.id===project.id?{...p,tags:e.target.value}:p));}}/></div>
+        <div className="field"><Label htmlFor="story-title">书名</Label><Input id="story-title" value={project.title} onChange={e=>{editProject({title:e.target.value});}}/></div>
+        <div className="field"><Label htmlFor="story-summary">小说概要</Label><Textarea id="story-summary" rows={4} value={project.summary} onChange={e=>{editProject({summary:e.target.value});}} placeholder="概括故事主线、人物和吸引读者的悬念……"/></div>{projectFieldActions("summary")}
+        <div className="field"><Label htmlFor="story-style">创作风格</Label><Textarea id="story-style" className="creative-style-editor" rows={4} maxLength={8000} disabled={!!fieldBusy} value={project.style} onChange={e=>{editProject({genre:"",style:e.target.value});}} placeholder="自由填写题材、叙事视角、语言风格、节奏和希望避免的写法……"/></div>
+        {!project.style.trim()&&<Button className="style-template-button" variant="outline" size="sm" disabled={!!fieldBusy} onClick={()=>{editProject({genre:"",style:creativeStyleTemplate});}}>插入风格模板</Button>}{projectFieldActions("style")}
+        <div className="field"><Label htmlFor="book-outline">全书大纲</Label><Textarea id="book-outline" rows={6} maxLength={16000} value={project.book_outline||""} onSelect={e=>{const el=e.currentTarget;setOutlineSelection({start:el.selectionStart,end:el.selectionEnd,text:el.value.slice(el.selectionStart,el.selectionEnd)});}} onChange={e=>{setOutlineSelection({start:0,end:0,text:""});editProject({book_outline:e.target.value});}} placeholder="整体开端、冲突、关键转折、人物成长与结局方向；下方章节概述是每章章纲。"/></div>{projectFieldActions("book_outline")}
+        <div className="field"><Label htmlFor="project-tags">作品标签</Label><Input id="project-tags" maxLength={1000} value={project.tags||""} placeholder="用逗号分隔，例如：连载中，悬疑" onChange={e=>{editProject({tags:e.target.value});}}/></div>
         <h3 className="history-heading">故事资料</h3><p className="dialog-note">在同一个文本框里用 # 标题自由区分主线、人物和其他设定。标签可以随时增删。</p>
         <div className="field"><Label htmlFor="story-bible">资料正文</Label><Textarea id="story-bible" className="story-bible-editor" rows={18} value={project.story_bible||""} onSelect={e=>{const el=e.currentTarget;setBibleSelection({start:el.selectionStart,end:el.selectionEnd,text:el.value.slice(el.selectionStart,el.selectionEnd)});}} onChange={e=>{setProjectDirty(true);setBibleSelection({start:0,end:0,text:""});setProjects(items=>items.map(p=>p.id===project.id?{...p,story_bible:e.target.value}:p));}} placeholder="例如：# 故事主线\n# 人物\n# 世界与规则……"/></div>
-        {!project.story_bible?.trim()&&<Button variant="outline" size="sm" onClick={()=>{setProjectDirty(true);setProjects(items=>items.map(p=>p.id===project.id?{...p,story_bible:storyTemplate}:p));}}>插入默认模板</Button>}
+        {!project.story_bible?.trim()&&<Button variant="outline" size="sm" onClick={()=>{editProject({story_bible:storyTemplate});}}>插入默认模板</Button>}
         <div className="field"><Label htmlFor="field-instruction">AI 修改要求（可选）</Label><Textarea id="field-instruction" rows={2} value={fieldInstruction} onChange={e=>setFieldInstruction(e.target.value)} placeholder="例如：扩写选中的人物动机；保持悬疑氛围……"/></div>
         <p className="model-hint">选中资料中的文字后，“扩写”和“重写”只处理该段；未选中时处理整份资料。生成按预算选择资料；超出容量时会提示缩小范围。硬性规则建议整理为正式设定。</p>{projectFieldActions("story_bible")}
         <PublicationPanel key={project.id+":publication"} projectId={project.id} before={beforeLongform} run={auxiliaryAI} stop={stopGeneration}/>
@@ -636,6 +729,8 @@ export default function Home({onLogout}:{onLogout?:()=>void}={}) {
         <div className="field-ai-actions"><Button variant="outline" size="sm" disabled={reviewBusy} onClick={()=>void reviewSettings()}>{reviewBusy?"检查中…":"AI 检查资料与章节冲突"}</Button></div>
         {reviewBusy&&<div className="field-preview"><strong>正在检查</strong><p className={skipAnimation?"":"typing-output"}>{streaming||"正在连接模型…"}</p><Button size="sm" variant="outline" onClick={stopGeneration}>停止</Button></div>}
         {reviewText&&<div className="field-preview"><strong>冲突检查建议</strong><p>{reviewText}</p><Button size="sm" variant="outline" onClick={()=>setReviewText("")}>关闭</Button></div>}
+        <div className="longform-actions"><Button variant="outline" size="sm" onClick={()=>void compareProjectRecovery()}>对比本地恢复设定</Button></div>
+        {projectRecovery&&<section><RevisionCompare oldText={JSON.stringify(projectRecovery.remote,null,2)} newText={JSON.stringify(projectRecovery.local,null,2)}/><Button variant="outline" size="sm" onClick={preserveProjectRecovery}>保留本地副本并读取服务器版</Button><Button variant="outline" size="sm" onClick={()=>setProjectRecovery(null)}>关闭对照</Button></section>}
         <div className="dialog-actions"><Button variant="destructive" onClick={async()=>{if(!window.confirm("将整部作品移出工作台？作品、章节和正文会保留；如已发布，会同步下架。恢复入口稍后提供。"))return;if(!await flushAllChapters())return;if(projectDirty&&!await saveProject(project))return;await post("deleteProject",{id:project.id});setStoryOpen(false);setProjectId("");await load();}}>删除作品</Button><Button onClick={async()=>{if(await saveProject(project))setStoryOpen(false);}}>保存设定</Button></div></DialogContent></Dialog>}{project&&<Tabs className="workspace-mode-tabs" value={mode} onValueChange={async value=>{if(!await flushAllChapters())return;setMode(value as "outline"|"body");setReaderJump(null);setSelection("");}}><TabsList aria-label="切换大纲或正文"><TabsTrigger value="outline" disabled={busy||!!fieldBusy}><FileText size={16}/> 大纲</TabsTrigger><TabsTrigger value="body" disabled={busy||!!fieldBusy}><PenLine size={16}/> 正文</TabsTrigger></TabsList></Tabs>}</div>
         {loading?<div className="workspace-skeleton" role="status" aria-label="正在加载作品"><div/><div/><div/><p>正在读取作品…</p></div>:!project? <section className="welcome"><div className="welcome-icon"><BookOpen size={32}/></div><div className="eyebrow">新的故事</div><h1>从一个念头，写到最后一章。</h1><p>先创建作品，写下故事设定。你可以生成大纲，也可以从空白章节开始。</p><Button onClick={()=>setNewOpen(true)}><Plus size={17}/> 新建小说</Button></section>:
         <><div className="editor-heading"><div><span className="eyebrow">{view==="read"?"连续浏览":chapter?`第 ${chapters.findIndex(c=>c.id===chapter.id)+1} 章`:"故事蓝图"}</span><h1>{(view==="read"?readingChapter:chapter)?.title||project.title}</h1></div></div><div className="reading-toolbar" role="group" aria-label="浏览或编辑"><small className="mobile-save-state" role="status">{saveError?"保存失败 · 请重试":saving?"保存中…":projectDirty||Object.keys(pendingPatch.current).length?"有未保存修改":savedAt?`已保存 · ${savedAt}`:"已保存"}</small><Button variant={view==="read"?"secondary":"ghost"} size="sm" aria-pressed={view==="read"} onClick={()=>void readChapters()}>连续浏览</Button><Button variant={view==="edit"?"secondary":"ghost"} size="sm" aria-pressed={view==="edit"} disabled={!chapters.length||busy||!!fieldBusy} onClick={()=>void editChapter(readingChapterId||chapterId||chapters[0]?.id)}>单章编辑</Button>{view==="edit"&&<span>自动保存 · 返回浏览会恢复阅读位置</span>}{project&&<Button className="mobile-assistant-toggle" variant="outline" size="sm" aria-expanded={mobileAssistantOpen} onClick={()=>{setSidebar(false);setMobileAssistantOpen(true);}}><Sparkles size={16}/> AI 助手</Button>}</div>
@@ -645,7 +740,7 @@ export default function Home({onLogout}:{onLogout?:()=>void}={}) {
           {mode==="outline"&&<div className="field"><Label htmlFor="insert-after">AI 插入位置</Label><select id="insert-after" value={insertAfterId} onChange={e=>setInsertAfterId(e.target.value)}><option value="__start__">全书最前面</option>{chapters.map((c,i)=><option key={c.id} value={c.id}>第 {i+1} 章《{c.title}》之后</option>)}</select><p className="model-hint">插入只新增章节，已有正文保留；相邻正文会提示复核。</p></div>}
           <div className="generate-actions">{mode==="outline"?<><Button className="primary-action" disabled={busy||false} onClick={()=>void generate("outline")}><Sparkles size={16}/>{busy?"生成中…":"生成章节大纲"}</Button><div className="action-grid"><Button variant="outline" disabled={busy||!chapter||false} onClick={()=>void generate("rewrite")}><RefreshCw size={15}/> 重写本章</Button><Button variant="outline" disabled={busy||!chapters.length||false} onClick={()=>void generate("append")}><Plus size={15}/> 追加大纲</Button><Button variant="outline" disabled={busy||false} onClick={()=>void generate("insert")}><Plus size={15}/> AI 插入大纲</Button></div></>:<><Button className="primary-action" disabled={busy||!chapter||false} onClick={()=>void generate("body")}><Sparkles size={16}/>{busy?"生成中…":"生成本章正文"}</Button><div className="action-grid"><Button variant="outline" disabled={busy||!chapter?.body||false} onClick={()=>void generate("continue")}>从光标处续写</Button><Button variant="outline" disabled={busy||auxBusy||!chapter?.body} onClick={()=>void generate("bodyRewrite")}>重写整章正文</Button><Button variant="outline" disabled={busy||auxBusy||!chapter?.body} onClick={async()=>{
             if(!chapter)return;
-            try{if(!await beforeLongform())return;const target=await ensureChapter(chapter.id);const result=await auxiliaryAI({kind:"selection",selected:{id:target.id},selection:target.body,operation:"style",baseBody:target.body,instruction:instruction||"按作品创作风格调整，保留事实"});if(result.text)setProposal({kind:"bodyRewrite",target:target.id,text:result.text,baseBody:target.body,runId:result.runId,complete:true});}catch(e){toast.error(e instanceof Error?e.message:"换风格失败");}
+            try{if(!await beforeLongform())return;const target=await ensureChapter(chapter.id);const result=await auxiliaryAI({kind:"selection",selected:{id:target.id},selection:target.body,operation:"style",baseBody:target.body,instruction:instruction||"按作品创作风格调整，保留事实"});if(result.text){const next:Proposal={kind:"bodyRewrite",adoptionId:crypto.randomUUID(),target:target.id,text:result.text,baseBody:target.body,baseBodyRevision:result.bodyRevision??target.body_revision,baseOutlineRevision:result.outlineRevision??target.outline_revision,baseProjectRevision:result.projectRevision??project.project_revision,baseOrderRevision:result.orderRevision??project.order_revision,runId:result.runId,complete:true};setProposal(next);await retainDraft("bodyRewrite",JSON.stringify(next),target.id);}}catch(e){toast.error(e instanceof Error?e.message:"换风格失败");}
           }}>整章换风格</Button></div><p className="model-hint">将光标放在正文中指定位置；未放置时从章末续写。</p></>}</div><p className="model-hint">{model.model?`当前模型 · ${model.model}`:"尚未配置模型"} <button onClick={()=>setSettingsOpen(true)}>设置</button></p>
           <p className="model-hint">默认模型每日全站共用 30 次额度。AI 会从当前作品读取所需大纲、事实记忆与前文；滚动预加载只读取已保存内容，不调用模型。</p>
           {busy&&generationKind===null&&<p role="status">正在保存内容并整理记忆… <Button size="sm" variant="outline" onClick={stopGeneration}>停止整理</Button></p>}{busy&&generationKind!==null&&<section className="proposal"><div className="proposal-head"><span>AI 正在输出</span><button className="icon-button" onClick={stopGeneration} aria-label="停止生成"><X size={16}/></button></div><div className="proposal-scroll" ref={streamBox} onScroll={e=>{const el=e.currentTarget;followStream.current=el.scrollHeight-el.scrollTop-el.clientHeight<48;}}><p className={skipAnimation?"proposal-body":"proposal-body typing-output"} aria-live="polite">{streaming||"正在连接模型…"}</p></div><div className="proposal-buttons"><Button variant="outline" size="sm" onClick={()=>setSkipAnimation(!skipAnimation)}>{skipAnimation?"启用动画":"关闭动画"}</Button><Button variant="outline" size="sm" onClick={stopGeneration}>停止生成</Button></div></section>}

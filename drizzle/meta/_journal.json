@@ -99,6 +99,27 @@
       "when": 1792665089151,
       "tag": "0013_quick_the_watchers",
       "breakpoints": true
+    },
+    {
+      "idx": 14,
+      "version": "6",
+      "when": 1798602085552,
+      "tag": "0014_p0_revision_manifests",
+      "breakpoints": true
+    },
+    {
+      "idx": 15,
+      "version": "6",
+      "when": 1798602423291,
+      "tag": "0015_p0_atomic_adoptions",
+      "breakpoints": true
+    },
+    {
+      "idx": 16,
+      "version": "6",
+      "when": 1798602518781,
+      "tag": "0016_p0_publication_history_parts",
+      "breakpoints": true
     }
   ]
 }

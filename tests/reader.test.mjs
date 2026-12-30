@@ -79,15 +79,19 @@ async function harness(modelText, modelStream = false) {
     },
   });
   const modules = new Map();
-  const environment={ DB: binding, DEEPSEEK_API_KEY: "offline-hosted-key", ADMIN_PASSWORD:"offline-admin-password-only" };
+  const environment={ DB: binding, DEEPSEEK_API_KEY: "offline-hosted-key", ADMIN_PASSWORD:"offline-admin-password-only", SESSION_SIGNING_KEY:"offline-test-signing-key-only-not-a-production-secret" };
   const workers = new vm.SyntheticModule(["env"], function () { this.setExport("env", environment); }, { context });
   async function load(file) {
     if (modules.has(file)) return modules.get(file);
-    const source = await readFile(file, "utf8");
-    const code = ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext } }).outputText;
-    const module = new vm.SourceTextModule(code, { context, identifier: file }); modules.set(file, module);
-    await module.link((name, importer) => name === "cloudflare:workers" ? workers : load(path.resolve(path.dirname(importer.identifier), name + ".ts")));
-    await module.evaluate(); return module;
+    const task=(async()=>{
+      const source = await readFile(file, "utf8");
+      const code = ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext } }).outputText;
+      const module = new vm.SourceTextModule(code, { context, identifier: file });
+      await module.link((name, importer) => name === "cloudflare:workers" ? workers : load(path.resolve(path.dirname(importer.identifier), name.endsWith(".ts")?name:name + ".ts")));
+      await module.evaluate(); return module;
+    })();
+    modules.set(file,task);
+    return task;
   }
   const route = await load(path.join(root, "app/api/workspace/route.ts"));
   const generate = await load(path.join(root, "app/api/generate/route.ts"));
@@ -96,13 +100,18 @@ async function harness(modelText, modelStream = false) {
   const publicationRoute=await load(path.join(root,"app/api/publication/route.ts"));
   const publicRoute=await load(path.join(root,"app/api/library/route.ts"));
   const publicationUtilities=(await load(path.join(root,"lib/publication.ts"))).namespace;
-  const login=await admin.namespace.POST(new Request("https://novel.test/api/admin",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({password:"123456"})}));
+  const login=await admin.namespace.POST(new Request("https://novel.test/api/admin",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({password:"offline-admin-password-only"})}));
   const cookie=login.headers.get("set-cookie").split(";")[0];
   const identityHeaders=identity=>({cookie:cookie+(identity?`; novel_ws=${identity}`:"")});
   function get(params = {}, identity = workspace) {
     return route.namespace.GET(new Request(`https://novel.test/api/workspace?${new URLSearchParams({ view: "catalog", ...params })}`, { headers: identityHeaders(identity) }));
   }
   function post(fields, identity = workspace) {
+    const source=fields.id&&sqlite.prepare("SELECT project_id,body_revision,outline_revision FROM chapters WHERE id=?").get(fields.id);
+    const snapshot=fields.action==="restoreSnapshot"?sqlite.prepare("SELECT project_id FROM project_snapshots WHERE id=?").get(fields.id):null;
+    const owner=fields.projectId||source?.project_id||snapshot?.project_id||(fields.action==="deleteProject"?fields.id:undefined);
+    const revisions=owner&&sqlite.prepare("SELECT project_revision,order_revision FROM projects WHERE id=?").get(owner);
+    fields={...(revisions?{expectedProjectRevision:revisions.project_revision,expectedOrderRevision:revisions.order_revision}:{}),...(source?{expectedBodyRevision:source.body_revision,expectedOutlineRevision:source.outline_revision}:{}),...fields};
     return route.namespace.POST(new Request("https://novel.test/api/workspace", { method: "POST", headers: { ...(identityHeaders(identity)), "Content-Type": "application/json" }, body: JSON.stringify(fields) }));
   }
   function ai(fields = {}, identity = workspace) {
@@ -127,7 +136,30 @@ test("management auth protects all private APIs, rejects forged cookies and cros
   assert.equal((await h.raw.POST(new Request(request,{method:"POST",headers:{cookie:h.cookie,Origin:"https://evil.test","Content-Type":"application/json"},body:JSON.stringify({action:"createProject",title:"should not exist"})}))).status,403);
   const status=await h.admin.GET(new Request("https://novel.test/api/admin",{headers:{cookie:h.cookie}}));assert.equal((await status.json()).authenticated,true);assert.match(status.headers.get("Cache-Control"),/no-store/);
   const logout=await h.admin.POST(new Request("https://novel.test/api/admin",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({action:"logout"})}));assert.match(logout.headers.get("Set-Cookie"),/Max-Age=0/);
-  h.environment.ADMIN_PASSWORD="ignored-environment-password";assert.equal((await h.raw.GET(new Request(request,{headers:{cookie:h.cookie}}))).status,200);assert.equal((await h.library()).status,200);
+  h.environment.SESSION_SIGNING_KEY="offline-new-signing-key-only-not-a-production-secret";
+  assert.equal((await h.raw.GET(new Request(request,{headers:{cookie:h.cookie}}))).status,401);
+  assert.equal((await h.library()).status,200);
+ }finally{h.close();}
+});
+
+test("management requires two independent secrets and fails closed without either",async()=>{
+ const h=await harness();try{
+  const request=new Request("https://novel.test/api/admin",{headers:{cookie:h.cookie}});
+  const login=password=>h.admin.POST(new Request("https://novel.test/api/admin",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({password})}));
+  assert.equal((await login("not-the-managed-password")).status,401);
+  const password=h.environment.ADMIN_PASSWORD,key=h.environment.SESSION_SIGNING_KEY;
+  for(const [p,k] of [["",key],[password,""],["short",key],[password,password]]){
+   h.environment.ADMIN_PASSWORD=p;h.environment.SESSION_SIGNING_KEY=k;
+   assert.deepEqual(await (await h.admin.GET(request)).json(),{configured:false,authenticated:false});
+   assert.equal((await login(password)).status,503);
+   assert.equal((await h.raw.GET(new Request("https://novel.test/api/workspace",{headers:{cookie:h.cookie}}))).status,401);
+   assert.equal((await h.library()).status,200);
+  }
+  h.environment.ADMIN_PASSWORD=password;h.environment.SESSION_SIGNING_KEY="a-rotated-test-only-signing-secret-of-sufficient-length";
+  assert.equal((await h.admin.GET(request)).status,200);assert.equal((await (await h.admin.GET(request)).json()).authenticated,false);
+  const result=await login(password);assert.equal(result.status,200);
+  const cookie=result.headers.get("set-cookie").split(";")[0];
+  assert.equal((await h.raw.GET(new Request("https://novel.test/api/workspace",{headers:{cookie}}))).status,200);
  }finally{h.close();}
 });
 
@@ -135,9 +167,9 @@ test("management login rate limits wrong passwords and uses a secure httpOnly co
  const h=await harness();try{
   assert.match(h.cookie,/^__Host-novel-admin=/);
   const login=password=>h.admin.POST(new Request("https://novel.test/api/admin",{method:"POST",headers:{"Content-Type":"application/json","CF-Connecting-IP":"192.0.2.9"},body:JSON.stringify({password})}));
-  const ok=await login("123456");assert.equal(ok.status,200);assert.match(ok.headers.get("Set-Cookie"),/HttpOnly; Secure; SameSite=Strict/);
+  const ok=await login("offline-admin-password-only");assert.equal(ok.status,200);assert.match(ok.headers.get("Set-Cookie"),/HttpOnly; Secure; SameSite=Strict/);
   for(let i=0;i<8;i++)assert.equal((await login("wrong")).status,401);
-  assert.equal((await login("123456")).status,429);
+  assert.equal((await login("offline-admin-password-only")).status,429);
  }finally{h.close();}
 });
 
@@ -153,7 +185,7 @@ test("drafts remain private until explicit publication, and published snapshots 
   const unchanged=await (await h.library({view:"chapter",id:"novel",chapterId:"c0"})).json();assert.match(unchanged.chapter.body,/BODY_0/);assert.equal(unchanged.next.id,"c1");assert.equal(unchanged.chapter.number,1);
   const info=await (await h.publicationInfo()).json();assert.equal(info.chapters.find(c=>c.id==="c0").changed,1);assert.ok(!JSON.stringify(info.chapters).includes("NEW_DRAFT_BODY"));
   await publishChapters(h,["c0"]);assert.equal((await (await h.library({view:"chapter",id:"novel",chapterId:"c0"})).json()).chapter.body,"NEW_DRAFT_BODY");
-  const event=JSON.parse(h.database.prepare("SELECT payload FROM publication_events WHERE project_id='novel' AND revision=2").get().payload);assert.match(event.beforeChapters[0].body,/BODY_0/);assert.equal(event.afterChapters[0].body,"NEW_DRAFT_BODY");
+  const event=h.database.prepare("SELECT id,payload FROM publication_events WHERE project_id='novel' AND revision=2").get();assert.equal(JSON.parse(event.payload).format,2);const parts=h.database.prepare("SELECT side,body FROM publication_event_chapters WHERE event_id=? AND chapter_id='c0'").all(event.id);assert.match(parts.find(p=>p.side==="before").body,/BODY_0/);assert.equal(parts.find(p=>p.side==="after").body,"NEW_DRAFT_BODY");
  }finally{h.close();}
 });
 
@@ -486,6 +518,7 @@ test("style AI supports all operations, preserves drafts, and informs outline an
   const h = await harness();
   try {
     const style = "题材：悬疑\n视角：第一人称\n避免：旁白解释" + "。".repeat(2100) + "末尾风格约束";
+    h.database.prepare("UPDATE projects SET style=? WHERE id='novel'").run(style);
     for (const operation of ["generate", "expand", "rewrite"]) {
       const response = await h.ai({ kind: "projectField", field: "style", operation, style, selected: undefined });
       assert.equal(response.status, 200);
@@ -493,16 +526,18 @@ test("style AI supports all operations, preserves drafts, and informs outline an
       assert.ok(h.prompts.at(-1).includes("末尾风格约束"));
     }
     const count = h.prompts.length;
+    h.database.prepare("UPDATE projects SET style='' WHERE id='novel'").run();
     assert.equal((await h.ai({ kind: "projectField", field: "style", operation: "expand", style: "", selected: undefined })).status, 400);
     assert.equal(h.prompts.length, count);
+    h.database.prepare("UPDATE projects SET style=? WHERE id='novel'").run(style);
     for (const kind of ["outline", "body"]) {
-      assert.equal((await h.ai({ kind, style })).status, 200);
+      assert.equal((await h.ai({ kind, style:"WRONG_CLIENT_STYLE" })).status, 200);
       assert.ok(h.prompts.at(-1).includes("创作风格：" + style));
     }
     const draft = await h.post({ action: "saveDraft", projectId: "novel", kind: "style", content: JSON.stringify({ field: "style", text: "预览草稿", draft: false }) });
     assert.equal(draft.status, 200);
     assert.ok((await (await h.get()).json()).drafts.some(d => d.kind === "style" && d.content.includes("预览草稿")));
-    assert.equal(h.database.prepare("SELECT style FROM projects WHERE id='novel'").get().style, "");
+    assert.equal(h.database.prepare("SELECT style FROM projects WHERE id='novel'").get().style, style);
   } finally { h.close(); }
 });
 
@@ -559,7 +594,7 @@ test("setting retrieval matches unique aliases, respects explicit choices, and m
   assert.deepEqual(selectSettings(entries,"老张在场",2).map(x=>x.entry.id),["rule","a"]);
   assert.equal(selectSettings(entries,"老张在场",2).find(x=>x.entry.id==="a").secret,true);
   assert.deepEqual(selectSettings(entries,"队长",2).map(x=>x.entry.id),["rule"]);
-  assert.deepEqual(selectSettings(entries,"",2,["b"],["rule"]).map(x=>x.entry.id),["b"]);
+  assert.deepEqual(selectSettings(entries,"",2,["b"],["rule"]).map(x=>x.entry.id),["rule","b"]);
   assert.equal(contextBudget(24000),15952);
 });
 
@@ -731,7 +766,8 @@ test("freeform setting organization verifies original evidence and source change
   assert.equal(data.entries[0].status,"candidate");
   assert.equal((await h.consistency({action:"acceptCandidates",ids:[data.entries[0].id]})).status,200);
   assert.equal(h.database.prepare("SELECT status FROM setting_entries LIMIT 1").get().status,"confirmed");
-  await h.post({...old,action:"updateProject",story_bible:"修改后的规则"});
+  const latest=(await (await h.get()).json()).projects.find(p=>p.id==="novel");
+  assert.equal((await h.post({...latest,action:"updateProject",story_bible:"修改后的规则"})).status,200);
   assert.equal((await h.consistency({action:"saveSettingExtraction",sourceHash:result.sourceHash,result:JSON.parse(result.text)})).status,409);
  }finally{h.close();}
 });
@@ -777,4 +813,114 @@ test("browser batch loader rejects missing chapters instead of silently exportin
     globalThis.fetch = async () => Response.json({ chapters: [{ id: "c0" }] });
     await assert.rejects(fetchChapterBatch("novel", ["c0", "c1"], "body"), /目录已变化/);
   } finally { globalThis.fetch = original; }
+});
+
+test("P0: stale project metadata and missing versions cannot silently overwrite newer settings",async()=>{
+ const h=await harness();try{
+  const old=(await (await h.get()).json()).projects.find(p=>p.id==="novel");
+  const a=await h.post({action:"updateProject",id:"novel",expectedProjectRevision:old.project_revision,summary:"当前概要"});assert.equal(a.status,200);
+  const b=await h.post({action:"updateProject",id:"novel",expectedProjectRevision:old.project_revision,summary:"旧概要",style:"另一编辑"});assert.equal(b.status,409);
+  const saved=h.database.prepare("SELECT summary,style,project_revision FROM projects WHERE id='novel'").get();
+  assert.equal(saved.summary,"当前概要");assert.equal(saved.style,"");assert.equal(saved.project_revision,old.project_revision+1);
+ }finally{h.close();}
+});
+test("P0: stale order or deletion fails atomically even for same chapter IDs",async()=>{
+ const h=await harness();try{
+  const ids=h.database.prepare("SELECT id FROM chapters WHERE project_id='novel' AND deleted_at IS NULL ORDER BY position,id").all().map(c=>c.id);
+  const base=h.database.prepare("SELECT order_revision FROM projects WHERE id='novel'").get().order_revision;
+  const next=[...ids].reverse();
+  assert.equal((await h.post({action:"reorder",projectId:"novel",ids:next,expectedOrderRevision:base})).status,200);
+  assert.equal((await h.post({action:"reorder",projectId:"novel",ids,expectedOrderRevision:base})).status,409);
+  await savePublicProfile(h);await publishChapters(h,["c0"]);
+  const count=h.database.prepare("SELECT COUNT(*) n FROM project_snapshots WHERE project_id='novel'").get().n;
+  assert.equal((await h.post({action:"deleteChapter",id:"c0",expectedOrderRevision:base})).status,409);
+  assert.equal(h.database.prepare("SELECT deleted_at FROM chapters WHERE id='c0'").get().deleted_at,null);
+  assert.equal(h.database.prepare("SELECT visible FROM published_chapters WHERE chapter_id='c0'").get().visible,1);
+  assert.equal(h.database.prepare("SELECT COUNT(*) n FROM project_snapshots WHERE project_id='novel'").get().n,count);
+  assert.deepEqual(h.database.prepare("SELECT id FROM chapters WHERE project_id='novel' AND deleted_at IS NULL ORDER BY position,id").all().map(c=>c.id),next);
+ }finally{h.close();}
+});
+test("P0: large manifests deduplicate revisions, restore chapters and structured canon, retain published snapshots",async()=>{
+ const h=await harness();try{
+  // 300 chapters of 4,500 Chinese characters: previously >4 MB per snapshot.
+  h.database.prepare("UPDATE chapters SET body=? WHERE project_id='novel' AND deleted_at IS NULL").run("旧".repeat(4500));
+  const insert=h.database.prepare("INSERT INTO chapters(id,project_id,position,title,body,updated_at) VALUES (?,?,?,?,?,?)");
+  for(let i=165;i<300;i++)insert.run("large"+i,"novel",i,"第"+i+"章","旧".repeat(4500),"2026-12-30");
+  const canon=await (await h.consistency({action:"saveEntry",kind:"world",name:"规则",content:"旧规则",status:"confirmed",hard:true})).json();
+  assert.equal((await h.consistency({action:"saveMemory",chapterId:"c0",bodyRevision:1,summary:"旧记忆",facts:"旧事实"})).status,200);
+  await savePublicProfile(h);await publishChapters(h,["c0"]);
+  assert.equal((await h.post({action:"snapshotProject",projectId:"novel",reason:"large-manifest"})).status,200);
+  const snap=h.database.prepare("SELECT id,payload FROM project_snapshots WHERE reason='large-manifest'").get();
+  assert.equal(JSON.parse(snap.payload).format,2);
+  assert.ok(Buffer.byteLength(snap.payload)<100000);
+  assert.equal(h.database.prepare("SELECT COUNT(*) n FROM project_snapshot_items WHERE snapshot_id=? AND kind='chapter'").get(snap.id).n,300);
+  assert.equal(h.database.prepare("SELECT COUNT(*) n FROM chapter_revision_contents WHERE project_id='novel'").get().n,300);
+  assert.equal((await h.post({action:"snapshotProject",projectId:"novel",reason:"unchanged-manifest"})).status,200);
+  assert.equal(h.database.prepare("SELECT COUNT(*) n FROM chapter_revision_contents WHERE project_id='novel'").get().n,300);
+  assert.equal((await h.post({action:"updateChapter",id:"c0",body:"新版",expectedBodyRevision:1})).status,200);
+  assert.equal((await h.consistency({action:"saveEntry",id:canon.id,version:canon.version,kind:"world",name:"规则",content:"新规则",status:"confirmed",hard:true})).status,200);
+  const newer=await (await h.consistency({action:"saveEntry",kind:"world",name:"后新增",content:"新事实",status:"confirmed"})).json();
+  assert.equal((await h.post({action:"restoreSnapshot",id:snap.id})).status,200);
+  const chapter=h.database.prepare("SELECT body,body_revision,memory_revision FROM chapters WHERE id='c0'").get();
+  assert.equal(chapter.body,"旧".repeat(4500));assert.ok(chapter.body_revision>2);assert.equal(chapter.memory_revision,chapter.body_revision);
+  const memory=h.database.prepare("SELECT * FROM chapter_memories WHERE chapter_id='c0'").get();assert.equal(memory.summary,"旧记忆");assert.equal(memory.body_revision,chapter.body_revision);
+  const restored=h.database.prepare("SELECT content,version FROM setting_entries WHERE id=?").get(canon.id);assert.equal(restored.content,"旧规则");assert.ok(restored.version>2);
+  assert.equal(h.database.prepare("SELECT status FROM setting_entries WHERE id=?").get(newer.id).status,"ignored");
+  assert.equal(h.database.prepare("SELECT body FROM published_chapters WHERE chapter_id='c0'").get().body,"旧".repeat(4500));
+  assert.ok(h.database.prepare("SELECT MAX(length(CAST(body AS BLOB))) AS bytes FROM chapter_revision_contents").get().bytes<2000000);
+ }finally{h.close();}
+});
+test("P0: canonical project values match actual AI prompt and reference snapshot",async()=>{
+ const h=await harness();try{
+  h.database.prepare("UPDATE projects SET summary='DB_NEW_SUMMARY',genre='科幻',style='DB_STYLE' WHERE id='novel'").run();
+  const r=await h.ai({selected:{id:"c3"},summary:"CLIENT_OLD_SUMMARY",style:"CLIENT_STYLE"});
+  assert.equal(r.status,200);const prompt=h.prompts.at(-1);
+  assert.ok(prompt.includes("DB_NEW_SUMMARY"));assert.ok(prompt.includes("DB_STYLE"));assert.ok(!prompt.includes("CLIENT_OLD_SUMMARY"));assert.ok(!prompt.includes("CLIENT_STYLE"));
+  const saved=h.database.prepare("SELECT refs FROM reference_runs WHERE project_id='novel' ORDER BY created_at DESC LIMIT 1").get();
+  const source=JSON.parse(saved.refs).find(x=>x.type==="project").content;
+  assert.ok(source.includes("DB_NEW_SUMMARY")&&prompt.includes(source));
+ }finally{h.close();}
+});
+
+test("P0: accepting a chapter draft is atomic and idempotent",async()=>{
+ const h=await harness();try{
+  const r=await h.ai({selected:{id:"c0"}});assert.equal(r.status,200);const g=await r.json();
+  const mutation={action:"adoptChapter",id:"c0",projectId:"novel",adoptionId:"test-adoption-1",body:"新正文",body_outline_revision:-1,runId:g.runId,expectedProjectRevision:g.projectRevision,expectedOrderRevision:g.orderRevision,expectedBodyRevision:g.bodyRevision,expectedOutlineRevision:g.outlineRevision};
+  const count=h.database.prepare("SELECT COUNT(*) n FROM project_snapshots").get().n;
+  // Inject a failure inside the transaction after the guarded idempotency row and snapshot.
+  h.database.exec("CREATE TRIGGER fail_adopt BEFORE UPDATE OF body ON chapters WHEN NEW.id='c0' BEGIN SELECT RAISE(ABORT,'forced adoption failure'); END");
+  assert.equal((await h.post(mutation)).status,503);
+  assert.equal(h.database.prepare("SELECT COUNT(*) n FROM draft_adoptions").get().n,0);
+  assert.equal(h.database.prepare("SELECT COUNT(*) n FROM project_snapshots").get().n,count);
+  assert.equal(h.database.prepare("SELECT adopted FROM reference_runs WHERE id=?").get(g.runId).adopted,0);
+  h.database.exec("DROP TRIGGER fail_adopt");
+  const first=await h.post(mutation);assert.equal(first.status,200);const result=await first.json();assert.equal(result.bodyRevision,g.bodyRevision+1);
+  const retry=await h.post(mutation);assert.equal(retry.status,200);assert.equal((await retry.json()).alreadyAdopted,true);
+  assert.equal(h.database.prepare("SELECT COUNT(*) n FROM draft_adoptions").get().n,1);assert.equal(h.database.prepare("SELECT COUNT(*) n FROM project_snapshots").get().n,count+1);
+  assert.equal(h.database.prepare("SELECT body FROM chapters WHERE id='c0'").get().body,"新正文");
+  const ref=h.database.prepare("SELECT adopted,stale FROM reference_runs WHERE id=?").get(g.runId);assert.equal(ref.adopted,1);assert.equal(ref.stale,0);
+  assert.equal((await h.post({...mutation,body:"其他内容"})).status,409);
+ }finally{h.close();}
+});
+test("P0: stale context and chapter generation baselines reject without mutation",async()=>{
+ const h=await harness();try{
+  const r=await h.ai({selected:{id:"c1"}});assert.equal(r.status,200);const g=await r.json();
+  const p=h.database.prepare("SELECT project_revision FROM projects WHERE id='novel'").get();
+  assert.equal((await h.post({action:"updateProject",id:"novel",expectedProjectRevision:p.project_revision,summary:"changed"})).status,200);
+  assert.equal((await h.post({action:"adoptChapter",projectId:"novel",id:"c1",adoptionId:"stale-before-adopt",body:"不许采用",runId:g.runId,expectedProjectRevision:g.projectRevision,expectedOrderRevision:g.orderRevision,expectedBodyRevision:g.bodyRevision,expectedOutlineRevision:g.outlineRevision})).status,409);
+  assert.match(h.database.prepare("SELECT body FROM chapters WHERE id='c1'").get().body,/BODY_1/);
+  const old=g.bodyRevision;assert.equal((await h.post({action:"updateChapter",id:"c1",body:"当前正文",expectedBodyRevision:old})).status,200);
+  assert.equal((await h.ai({kind:"bodyRewrite",selected:{id:"c1"},expectedBodyRevision:old})).status,409);
+ }finally{h.close();}
+});
+test("P0: publishing 50 long chapters writes sharded event history",async()=>{
+ const h=await harness();try{
+  h.database.prepare("UPDATE chapters SET body=? WHERE project_id='novel' AND position<50").run("长".repeat(16000));
+  await savePublicProfile(h);await publishChapters(h,Array.from({length:50},(_,i)=>"c"+i));
+  const event=h.database.prepare("SELECT id,payload FROM publication_events WHERE project_id='novel' AND revision=1").get();
+  assert.equal(JSON.parse(event.payload).afterChapterIds.length,50);
+  assert.ok(Buffer.byteLength(event.payload)<200000);
+  assert.equal(h.database.prepare("SELECT COUNT(*) n FROM publication_event_chapters WHERE event_id=? AND side='after'").get(event.id).n,50);
+  assert.equal(h.database.prepare("SELECT body FROM publication_event_chapters WHERE event_id=? AND chapter_id='c0'").get(event.id).body,"长".repeat(16000));
+ }finally{h.close();}
 });
