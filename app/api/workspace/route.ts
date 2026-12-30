@@ -1,3 +1,4 @@
+import {outlinePlan,outlinePlanGuard,changedOutlineReferences} from "../../../lib/outline-plan";
 import {snapshotStatements,validateManifest,restoreManifestStatements} from "../../../lib/project-snapshots";
 import { withdrawalStatements } from "../../../lib/publication";
 import { requireAdmin, privateResponse } from "../../../lib/admin-auth";
@@ -185,6 +186,30 @@ async function handlePOST(request:Request) {
       await db().batch([orderGuard(projectId,data.expectedOrderRevision),db().prepare("UPDATE chapters SET position=(SELECT CAST(key AS INTEGER) FROM json_each(?) WHERE value=chapters.id) WHERE project_id=? AND deleted_at IS NULL AND id IN (SELECT value FROM json_each(?))").bind(JSON.stringify(ids),projectId,JSON.stringify(ids))]);
       await invalidateReferences(db(),projectId,"order",projectId);
       return Response.json({ok:true});
+    }
+    if((action==="previewOutlinePlan"||action==="applyOutlinePlan")&&projectId){
+      let plan:Awaited<ReturnType<typeof outlinePlan>>;
+      try{plan=await outlinePlan(db(),projectId,data.chapters,data.outlineBaselines,Number(data.expectedProjectRevision),Number(data.expectedOrderRevision),str(data.runId,100));}
+      catch(e){return fail(e instanceof Error?e.message:"章纲预览失败",409);}
+      if(action==="previewOutlinePlan")return Response.json({token:plan.token,changes:plan.changes,retained:plan.retained});
+      if(data.token!==plan.token)return fail("章纲差异预览已经过期，请重新预览",409);
+      const selected=Array.isArray(data.selectedIndices)?data.selectedIndices:[];
+      if(!selected.length||selected.length>30||new Set(selected).size!==selected.length||selected.some(i=>!Number.isInteger(i)||Number(i)<0||Number(i)>=plan.changes.length))return fail("请选择有效的章纲变更");
+      const changes=plan.changes.filter(c=>selected.includes(c.index)&&c.type!=="unchanged");
+      if(!changes.length)return fail("所选章纲内容没有变更");
+      const updates=changes.filter(c=>c.type==="update"),append=changes.filter(c=>c.type==="append"),time=now();
+      const nextPosition=plan.rows.length?plan.rows.reduce((max,c)=>Math.max(max,c.position),-1)+1:0;
+      const added=append.map((c,i)=>({id:crypto.randomUUID(),title:c.title,synopsis:c.synopsis,position:nextPosition+i}));
+      // Only change the selected chapter outline; body, stable ID, memory
+      // and independent public snapshot all survive.
+      const changedIds=updates.map(c=>c.id!);
+      const affected=changedOutlineReferences(db(),projectId,changedIds,plan.runId);
+      const orderAffected=added.length?await referenceInvalidationStatements(db(),projectId,"order",projectId,plan.runId,[...plan.rows.map(c=>c.id),...added.map(c=>c.id)]):[];
+      await db().batch([...snapshotStatements(db(),projectId,"选择采用章纲差异前"),outlinePlanGuard(db(),projectId,plan),
+        ...updates.map(c=>db().prepare("UPDATE chapters SET title=?,synopsis=?,outline_revision=outline_revision+1,continuity_review=CASE WHEN body<>'' THEN 1 ELSE continuity_review END,updated_at=? WHERE id=? AND project_id=? AND deleted_at IS NULL").bind(c.title,c.synopsis,time,c.id,projectId)),
+        ...added.map(c=>insertChapter(projectId,c,c.position)),...affected,...orderAffected,
+        ...(plan.runId?[db().prepare("UPDATE reference_runs SET adopted=1 WHERE id=? AND project_id=?").bind(plan.runId,projectId)]:[])]);
+      return Response.json({ok:true,id:updates[0]?.id||added[0]?.id,updated:updates.length,added:added.length,retained:plan.rows.length-updates.length});
     }
     if(action==="replaceOutline"&&projectId&&Array.isArray(data.chapters)){
       if(!await activeProject(projectId))return fail("作品不存在",403);

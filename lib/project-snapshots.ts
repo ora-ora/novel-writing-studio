@@ -9,8 +9,8 @@ const memoryFields="chapter_id project_id body_revision summary facts candidates
 const json=(fields:string,alias:string)=>"json_object("+fields.split(" ").map(k=>"'"+k+"',"+alias+"."+k).join(",")+")";
 const at=(field:string,alias="i")=>"json_extract("+alias+".payload,'$."+field+"')";
 
-export function snapshotStatements(db:D1Database,projectId:string,reason:string){
- const id=crypto.randomUUID(),time=new Date().toISOString();
+export function snapshotStatements(db:D1Database,projectId:string,reason:string,id=crypto.randomUUID()){
+ const time=new Date().toISOString();
  return [
   db.prepare("INSERT INTO project_snapshots (id,project_id,reason,payload,created_at) SELECT ?,p.id,?,json_object('format',2,'project',"+json(projectFields,"p")+"),? FROM projects p WHERE p.id=?").bind(id,reason,time,projectId),
   db.prepare("INSERT OR IGNORE INTO chapter_revision_contents (chapter_id,project_id,body_revision,outline_revision,title,synopsis,body) SELECT id,project_id,body_revision,outline_revision,title,synopsis,body FROM chapters WHERE project_id=? AND deleted_at IS NULL").bind(projectId),

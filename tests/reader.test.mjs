@@ -1,6 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFile, readdir } from "node:fs/promises";
+import { readFile, readdir, mkdtemp, rm, writeFile, stat } from "node:fs/promises";
+import os from "node:os";
+import {execFileSync} from "node:child_process";
 import path from "node:path";
 import vm from "node:vm";
 import { DatabaseSync } from "node:sqlite";
@@ -9,6 +11,8 @@ import { batchAround, fetchChapterBatch, hasBody } from "../lib/chapters.ts";
 import { moveChapterId } from "../lib/chapter-order.ts";
 import { mergeCreativeStyle } from "../lib/creative-style.ts";
 import { cleanAIChapterTitle } from "../lib/chapter-title.ts";
+import { paragraphDiff,applyParagraphChoices } from "../lib/paragraph-diff.ts";
+import { validateExportManifest,validateExportBatch,markdownHeader,markdownChapter } from "../lib/export-manifest.ts";
 import { selectSettings, contextBudget, fingerprint } from "../lib/longform.ts";
 
 const workspace = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
@@ -99,6 +103,7 @@ async function harness(modelText, modelStream = false) {
   const consistencyRoute = await load(path.join(root, "app/api/consistency/route.ts"));
   const admin=await load(path.join(root,"app/api/admin/route.ts"));
   const taskRoute=await load(path.join(root,"app/api/tasks/route.ts"));
+  const exportRoute=await load(path.join(root,"app/api/export/route.ts"));
   const publicationRoute=await load(path.join(root,"app/api/publication/route.ts"));
   const publicRoute=await load(path.join(root,"app/api/library/route.ts"));
   const publicationUtilities=(await load(path.join(root,"lib/publication.ts"))).namespace;
@@ -128,7 +133,9 @@ async function harness(modelText, modelStream = false) {
   const library=params=>publicRoute.namespace.GET(new Request("https://novel.test/api/library?"+new URLSearchParams(params||{})));
   const tasks=(projectId="novel",id)=>taskRoute.namespace.GET(new Request("https://novel.test/api/tasks?"+new URLSearchParams({projectId,...(id?{id}:{})}),{headers:{cookie}}));
   const cancelTask=(id,projectId="novel")=>taskRoute.namespace.POST(new Request("https://novel.test/api/tasks",{method:"POST",headers:{cookie,"Content-Type":"application/json"},body:JSON.stringify({action:"cancel",projectId,id})}));
-  return { get, post, ai, consistency, details,tasks,cancelTask,rawTasks:taskRoute.namespace, prompts, publication,publicationInfo,library,environment,cookie,admin:admin.namespace,raw:route.namespace,rawAI:generate.namespace,rawConsistency:consistencyRoute.namespace,rawPublication:publicationRoute.namespace,publicationUtilities,database: sqlite, close: () => sqlite.close() };
+  const createExport=(projectId="novel")=>exportRoute.namespace.POST(new Request("https://novel.test/api/export",{method:"POST",headers:{cookie,"Content-Type":"application/json"},body:JSON.stringify({projectId})}));
+  const exportBatch=(snapshotId,ids,projectId="novel")=>exportRoute.namespace.GET(new Request("https://novel.test/api/export?"+new URLSearchParams({projectId,snapshotId,...(ids?{ids:ids.join(",")}:{})}),{headers:{cookie}}));
+  return { get, post, ai, consistency, details,tasks,cancelTask,rawTasks:taskRoute.namespace,createExport,exportBatch,rawExport:exportRoute.namespace, prompts, publication,publicationInfo,library,environment,cookie,admin:admin.namespace,raw:route.namespace,rawAI:generate.namespace,rawConsistency:consistencyRoute.namespace,rawPublication:publicationRoute.namespace,publicationUtilities,database: sqlite, close: () => sqlite.close() };
 }
 
 test("management auth protects all private APIs, rejects forged cookies and cross-origin writes",async()=>{
@@ -1061,4 +1068,160 @@ test("P1: short streamed fragment is checkpointed on a timer even when provider 
   controller.close();while(!(await reader.read()).done){}
   const done=(await (await h.tasks("novel","p1-timer")).json()).task;assert.equal(done.status,"completed");assert.deepEqual(done.usage,{inputTokens:321,outputTokens:7,totalTokens:328});
  }finally{h.close();}
+});
+
+test("P2: fixed export uses immutable ordered chapters even after cross-device edits",async()=>{
+ const h=await harness();try{
+  const result=await h.createExport();assert.equal(result.status,200);const {manifest}=await result.json();await validateExportManifest(manifest);
+  assert.equal(manifest.chapterCount,165);assert.equal(manifest.chapters[0].id,"c0");
+  const first=(await (await h.exportBatch(manifest.snapshotId,["c0","c1"])).json()).chapters;await validateExportBatch(manifest.chapters.slice(0,2),first);
+  assert.equal((await h.post({action:"updateChapter",id:"c2",body:"未同步的新正文"})).status,200);
+  const current=h.database.prepare("SELECT project_revision FROM projects WHERE id='novel'").get();assert.equal((await h.post({action:"updateProject",id:"novel",expectedProjectRevision:current.project_revision,title:"新版标题"})).status,200);
+  const second=(await (await h.exportBatch(manifest.snapshotId,["c2","c3"])).json()).chapters;await validateExportBatch(manifest.chapters.slice(2,4),second);
+  assert.match(second[0].body,/BODY_2/);assert.ok(!second[0].body.includes("未同步的新正文"));
+  const reread=(await (await h.exportBatch(manifest.snapshotId)).json()).manifest;assert.equal(reread.manifestHash,manifest.manifestHash);assert.notEqual(reread.project.title,"新版标题");
+  const tampered=[{...second[0],body:"修改"},second[1]];await assert.rejects(validateExportBatch(manifest.chapters.slice(2,4),tampered));
+  assert.match(markdownHeader(manifest),/章数: 165/);assert.match(markdownChapter(second[0],2),/第3章/);
+  assert.equal((await h.exportBatch(manifest.snapshotId,["foreign"])).status,409);
+  assert.equal((await h.exportBatch(manifest.snapshotId,["c0"],"private")).status,404);
+  assert.equal((await h.rawExport.GET(new Request("https://novel.test/api/export?projectId=novel"))).status,401);
+  const fresh=(await (await h.createExport()).json()).manifest;assert.notEqual(fresh.manifestHash,manifest.manifestHash);
+  assert.equal((await (await h.exportBatch(fresh.snapshotId,["c2"])).json()).chapters[0].body,"未同步的新正文");
+ }finally{h.close();}
+});
+test("P2: rollback preview restores the exact reader release without touching private draft, profile or history",async()=>{
+ const h=await harness();try{
+  await savePublicProfile(h);await publishChapters(h,["c0","c1"]);
+  const initial=h.database.prepare("SELECT body FROM published_chapters WHERE chapter_id='c0'").get().body;
+  assert.equal((await h.post({action:"updateChapter",id:"c0",body:"作者的新稿"})).status,200);
+  await savePublicProfile(h,{title:"新版公开名"});await publishChapters(h,["c0","c2"]);
+  const before=(await (await h.publicationInfo()).json());assert.equal(before.releases.length,2);
+  const prep=await h.publication({action:"previewRollback",targetRevision:1});assert.equal(prep.status,200);const plan=await prep.json();assert.equal(plan.fromRevision,2);assert.equal(plan.counts.hide,1);assert.equal(plan.counts.replace,1);assert.deepEqual(plan.order.map(c=>c.id),["c0","c1"]);
+  assert.equal((await (await h.library({view:"chapter",id:"novel",chapterId:"c0"})).json()).chapter.body,"作者的新稿");
+  // Simulate another successful publish after preview. Old token must be refused.
+  await savePublicProfile(h,{intro:"最新公开简介"});await publishChapters(h,[]);
+  assert.equal((await h.publication({action:"rollback",targetRevision:1,token:plan.token})).status,409);
+  const fresh=(await (await h.publication({action:"previewRollback",targetRevision:1})).json());
+  const result=await h.publication({action:"rollback",targetRevision:1,token:fresh.token});assert.equal(result.status,200);assert.equal((await result.json()).revision,4);
+  const restored=(await (await h.library({view:"book",id:"novel"})).json());assert.equal(restored.book.title,"失眠警戒");assert.deepEqual(restored.chapters.map(c=>c.id),["c0","c1"]);
+  assert.equal((await (await h.library({view:"chapter",id:"novel",chapterId:"c0"})).json()).chapter.body,initial);
+  assert.equal((await h.library({view:"chapter",id:"novel",chapterId:"c2"})).status,404);
+  assert.equal(h.database.prepare("SELECT body FROM chapters WHERE id='c0'").get().body,"作者的新稿");
+  assert.equal(h.database.prepare("SELECT intro FROM publication_profiles WHERE project_id='novel'").get().intro,"最新公开简介");
+  assert.equal(h.database.prepare("SELECT event FROM publication_events WHERE project_id='novel' AND revision=4").get().event,"rollback");
+  assert.equal(h.database.prepare("SELECT COUNT(*) n FROM publication_releases WHERE project_id='novel'").get().n,4);
+  assert.equal(h.database.prepare("SELECT COUNT(*) n FROM publication_release_contents WHERE project_id='novel' AND chapter_id='c0'").get().n,2);
+ }finally{h.close();}
+});
+test("P2: restoring deleted private chapters requires explicit re-publication confirmation; rollback is atomic",async()=>{
+ const h=await harness();try{
+  await savePublicProfile(h);await publishChapters(h,["c0","c1"]);
+  assert.equal((await h.post({action:"deleteChapter",id:"c0"})).status,200);
+  assert.equal((await h.library({view:"chapter",id:"novel",chapterId:"c0"})).status,404);
+  const preview=(await (await h.publication({action:"previewRollback",targetRevision:1})).json());
+  assert.deepEqual(preview.removedPrivate.map(c=>c.id),["c0"]);
+  assert.equal((await h.publication({action:"rollback",targetRevision:1,token:preview.token})).status,409);
+  h.database.exec("CREATE TRIGGER fail_rollback BEFORE UPDATE OF body ON published_chapters WHEN NEW.chapter_id='c0' BEGIN SELECT RAISE(ABORT,'rollback test failure'); END");
+  assert.notEqual((await h.publication({action:"rollback",targetRevision:1,token:preview.token,confirmRemoved:true})).status,200);
+  assert.equal(h.database.prepare("SELECT revision FROM published_books WHERE project_id='novel'").get().revision,2);
+  assert.equal(h.database.prepare("SELECT COUNT(*) n FROM publication_events WHERE project_id='novel'").get().n,2);
+  h.database.exec("DROP TRIGGER fail_rollback");
+  assert.equal((await h.publication({action:"rollback",targetRevision:1,token:preview.token,confirmRemoved:true})).status,200);
+  assert.equal((await h.library({view:"chapter",id:"novel",chapterId:"c0"})).status,200);
+  assert.ok(h.database.prepare("SELECT deleted_at FROM chapters WHERE id='c0'").get().deleted_at);
+ }finally{h.close();}
+});
+test("P2: legacy publication gets current baseline but does not invent missing historical releases",async()=>{
+ const h=await harness();try{
+  await savePublicProfile(h);await publishChapters(h,["c0"]);await publishChapters(h,["c1"]);
+  // Simulate a pre-migration site with event history but no captured releases.
+  h.database.prepare("DELETE FROM publication_release_items").run();h.database.prepare("DELETE FROM publication_releases").run();h.database.prepare("DELETE FROM publication_release_contents").run();
+  assert.notEqual((await h.publication({action:"previewRollback",targetRevision:1})).status,200);
+  assert.equal((await h.publication({action:"captureRelease"})).status,200);
+  assert.equal((await h.publication({action:"captureRelease"})).status,200);
+  assert.equal(h.database.prepare("SELECT COUNT(*) n FROM publication_releases").get().n,1);
+  await h.publication({action:"unpublishChapter",chapterId:"c1"});
+  const preview=await h.publication({action:"previewRollback",targetRevision:2});assert.equal(preview.status,200);
+  assert.equal((await h.publication({action:"rollback",targetRevision:2,token:(await preview.json()).token})).status,200);
+  assert.equal((await h.library({view:"chapter",id:"novel",chapterId:"c1"})).status,200);
+ }finally{h.close();}
+});
+
+test("P2: complete local JSONL project archive verifies, restores history, excludes unrelated work and refuses tamper/overwrite",async()=>{
+ const h=await harness(),dir=await mkdtemp(path.join(os.tmpdir(),"paper-backup-fixture-"));try{
+  await savePublicProfile(h);await publishChapters(h,["c0"]);
+  const gen=await h.ai({selected:{id:"c0"},taskId:"backup-fixture-task"});assert.equal(gen.status,200);
+  await h.post({action:"saveDraft",projectId:"novel",kind:"body",content:"备份虚构草稿_MARK"});
+  await h.consistency({action:"saveEntry",kind:"world",name:"虚构规则",content:"RULE_BACKUP_MARK",status:"confirmed"});
+  await h.post({action:"snapshotProject",projectId:"novel",reason:"backup-fixture"});
+  await h.post({action:"deleteChapter",id:"c1"});
+  const source=path.join(dir,"source.sqlite"),archive=path.join(dir,"project.jsonl"),restored=path.join(dir,"restored.sqlite");
+  h.database.exec("VACUUM INTO '"+source.replaceAll("'","''")+"'");
+  const run=(...args)=>JSON.parse(execFileSync(process.execPath,["--experimental-sqlite",path.join(root,"scripts/project-backup.mjs"),...args],{encoding:"utf8",stdio:["ignore","pipe","pipe"]}));
+  const saved=run("backup",source,"novel",archive);assert.equal(saved.ok,true);assert.equal(saved.counts.projects,1);
+  assert.ok(saved.counts.generation_tasks>0&&saved.counts.publication_releases>0&&saved.counts.project_snapshot_items>0&&saved.counts.reference_items>0);
+  const verified=run("verify",archive);assert.equal(verified.verified,true);assert.equal(verified.restored,null);
+  const result=run("restore",archive,restored);assert.equal(result.verified,true);
+  assert.equal((await stat(restored)).mode&0o777,0o600);
+  const db=new DatabaseSync(restored,{readOnly:true});try{
+   assert.equal(db.prepare("SELECT COUNT(*) n FROM projects").get().n,1);assert.equal(db.prepare("SELECT id FROM projects").get().id,"novel");
+   assert.equal(db.prepare("SELECT content FROM setting_entries WHERE name='虚构规则'").get().content,"RULE_BACKUP_MARK");
+   assert.ok(db.prepare("SELECT deleted_at FROM chapters WHERE id='c1'").get().deleted_at);
+   assert.equal(db.prepare("SELECT content FROM generation_drafts WHERE content LIKE '%MARK'").get().content,"备份虚构草稿_MARK");
+   assert.equal(db.prepare("SELECT body FROM published_chapters WHERE chapter_id='c0'").get().body,h.database.prepare("SELECT body FROM published_chapters WHERE chapter_id='c0'").get().body);
+   assert.equal(db.prepare("SELECT COUNT(*) n FROM publication_release_items").get().n,saved.counts.publication_release_items);
+   assert.equal(db.prepare("SELECT COUNT(*) n FROM reference_runs").get().n,saved.counts.reference_runs);
+   assert.equal(db.prepare("SELECT COUNT(*) n FROM admin_attempts").get().n,0);
+   assert.equal(db.prepare("SELECT COUNT(*) n FROM generation_quota").get().n,0);
+  }finally{db.close();}
+  assert.throws(()=>run("restore",archive,restored));
+  const tampered=path.join(dir,"tampered.jsonl"),badTarget=path.join(dir,"bad.sqlite");
+  await writeFile(tampered,(await readFile(archive,"utf8")).replace("RULE_BACKUP_MARK","TAMPERED_RULE"));
+  assert.throws(()=>run("restore",tampered,badTarget));await assert.rejects(stat(badTarget));
+ }finally{h.close();await rm(dir,{recursive:true,force:true});}
+});
+
+test("P2: selective outline plan keeps stable chapter IDs, body and reader snapshots",async()=>{
+ const h=await harness('[{"title":"第一章 新开端","synopsis":"不同的第一章"},{"title":"后续","synopsis":"不同的第二章"}]');try{
+  await savePublicProfile(h);await publishChapters(h,["c0","c1"]);
+  const generated=await (await h.ai({kind:"outline",selected:undefined,count:2,taskId:"outline-plan-fixture"})).json();
+  assert.equal(generated.outlineBaselines.length,100);
+  const payload={projectId:"novel",chapters:generated.chapters,outlineBaselines:generated.outlineBaselines,expectedProjectRevision:generated.projectRevision,expectedOrderRevision:generated.orderRevision,runId:generated.runId};
+  const preview=await h.post({action:"previewOutlinePlan",...payload});assert.equal(preview.status,200);const plan=await preview.json();
+  assert.equal(plan.changes[0].hasBody,true);assert.equal(plan.retained,163);
+  const before=h.database.prepare("SELECT id,title,body,outline_revision FROM chapters WHERE project_id='novel' AND deleted_at IS NULL ORDER BY position").all();
+  const result=await h.post({action:"applyOutlinePlan",...payload,token:plan.token,selectedIndices:[0]});assert.equal(result.status,200);
+  const after=h.database.prepare("SELECT id,title,body,outline_revision FROM chapters WHERE project_id='novel' AND deleted_at IS NULL ORDER BY position").all();
+  assert.deepEqual(after.map(c=>[c.id,c.body]),before.map(c=>[c.id,c.body]));
+  assert.equal(after[0].title,"新开端");assert.equal(after[0].outline_revision,before[0].outline_revision+1);assert.equal(after[1].title,before[1].title);
+  assert.equal(h.database.prepare("SELECT continuity_review FROM chapters WHERE id='c0'").get().continuity_review,1);
+  assert.equal(h.database.prepare("SELECT title FROM published_chapters WHERE chapter_id='c0'").get().title,before[0].title);
+  assert.equal(h.database.prepare("SELECT adopted FROM reference_runs WHERE id=?").get(generated.runId).adopted,1);
+  assert.equal((await h.post({action:"applyOutlinePlan",...payload,token:plan.token,selectedIndices:[0,1]})).status,409);
+ }finally{h.close();}
+});
+test("P2: new outline can append selected chapters and stale preview never replaces an edited chapter",async()=>{
+ const h=await harness('[{"title":"甲","synopsis":"第一章"},{"title":"乙","synopsis":"第二章"},{"title":"丙","synopsis":"第三章"}]');try{
+  const {id}=await (await h.post({action:"createProject",title:"空白项目"})).json();
+  const generated=await (await h.ai({projectId:id,kind:"outline",selected:undefined,count:3,taskId:"empty-outline-fixture"})).json();
+  const payload={projectId:id,chapters:generated.chapters,outlineBaselines:generated.outlineBaselines,expectedProjectRevision:generated.projectRevision,expectedOrderRevision:generated.orderRevision,runId:generated.runId};
+  const plan=await (await h.post({action:"previewOutlinePlan",...payload})).json();
+  assert.equal((await h.post({action:"applyOutlinePlan",...payload,token:plan.token,selectedIndices:[0,2]})).status,200);
+  assert.deepEqual(h.database.prepare("SELECT title,position FROM chapters WHERE project_id=? ORDER BY position").all(id).map(c=>[c.title,c.position]),[["甲",0],["丙",1]]);
+  const generated2=await (await h.ai({kind:"outline",selected:undefined,count:3,taskId:"stale-outline-fixture"})).json();
+  const next={projectId:"novel",chapters:generated2.chapters,outlineBaselines:generated2.outlineBaselines,expectedProjectRevision:generated2.projectRevision,expectedOrderRevision:generated2.orderRevision,runId:generated2.runId};
+  const plan2=await (await h.post({action:"previewOutlinePlan",...next})).json();
+  assert.equal((await h.post({action:"updateChapter",id:"c1",body:"作者同期手稿"})).status,200);
+  assert.equal((await h.post({action:"applyOutlinePlan",...next,token:plan2.token,selectedIndices:[0,1]})).status,409);
+  assert.equal(h.database.prepare("SELECT body FROM chapters WHERE id='c1'").get().body,"作者同期手稿");
+  assert.equal(h.database.prepare("SELECT title FROM chapters WHERE id='c0'").get().title,"CHAPTER_0");
+ }finally{h.close();}
+});
+test("P2: paragraph choices preserve every selected character and original line ending",()=>{
+ const before="序言\r\n甲段🙂\n\n保持行\n乙段\n结尾",after="序言\r\n甲段新🙂\n\n保持行\n乙段新\n结尾";
+ const hunks=paragraphDiff(before,after),changed=hunks.flatMap((h,i)=>h.changed?[i]:[]);
+ assert.equal(changed.length,2);assert.equal(applyParagraphChoices(hunks,changed),after);assert.equal(applyParagraphChoices(hunks,[]),before);
+ assert.equal(applyParagraphChoices(hunks,[changed[0]]),"序言\r\n甲段新🙂\n\n保持行\n乙段\n结尾");
+ const longA="L\n".repeat(600)+"尾部A",longB="L\n".repeat(600)+"尾部B";const long=paragraphDiff(longA,longB);
+ assert.equal(applyParagraphChoices(long,[]),longA);assert.equal(applyParagraphChoices(long,long.flatMap((h,i)=>h.changed?[i]:[])),longB);
 });

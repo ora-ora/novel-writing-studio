@@ -237,7 +237,7 @@ async function handlePOST(request:Request) {
     if(input.projectId&&referenceContext)referenceId=await saveReferenceRun(env.DB!,input.projectId,referenceChapterId,kind,referenceContext,input.model,prompt);
     const references=referenceContext?{included:referenceContext.included,excluded:referenceContext.excluded,budget}:undefined;
     await task?.configure({...taskRequest,runId:referenceId,references});
-    const metadata={usage:undefined as ReturnType<typeof parseUsage>,taskId,runId:referenceId,projectRevision:projectSnapshot?Number(projectSnapshot.project_revision):undefined,orderRevision:projectSnapshot?Number(projectSnapshot.order_revision):undefined,outlineRevision:input.selected?.outline_revision,bodyRevision:input.selected?.body_revision,references};
+    const metadata={outlineBaselines:kind==="outline"&&input.projectId?chapters.slice(0,100).map(c=>({id:c.id,outlineRevision:c.outline_revision,bodyRevision:c.body_revision})):undefined,usage:undefined as ReturnType<typeof parseUsage>,taskId,runId:referenceId,projectRevision:projectSnapshot?Number(projectSnapshot.project_revision):undefined,orderRevision:projectSnapshot?Number(projectSnapshot.order_revision):undefined,outlineRevision:input.selected?.outline_revision,bodyRevision:input.selected?.body_revision,references};
     if(input.projectId&&input.selected?.id&&kind==="extractChapter"){
       const row=await env.DB!.prepare("SELECT body_revision FROM chapters WHERE id=? AND project_id=?").bind(input.selected.id,input.projectId).first<{body_revision:number}>();
       metadata.bodyRevision=input.selected.body_revision??row?.body_revision;

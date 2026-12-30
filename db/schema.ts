@@ -195,3 +195,22 @@ export const referenceItems=sqliteTable("reference_items",{
  projectId:text("project_id").notNull(),refIndex:integer("ref_index").notNull(),
  resourceType:text("resource_type").notNull(),resourceId:text("resource_id").notNull()
 },t=>[primaryKey({columns:[t.runId,t.refIndex]}),index("idx_reference_item_resource").on(t.projectId,t.resourceType,t.resourceId,t.runId)]);
+
+// Reader-visible releases are separate from the author's working revisions.
+// Content is deduplicated by the exact public source hash; the release header
+// and directory never mutate after capture.
+export const publicationReleases=sqliteTable("publication_releases",{
+ id:text("id").primaryKey(),projectId:text("project_id").notNull().references(()=>projects.id),
+ revision:integer("revision").notNull(),bookPayload:text("book_payload").notNull(),
+ captureToken:text("capture_token").notNull(),createdAt:text("created_at").notNull()
+},t=>[index("idx_publication_releases_project").on(t.projectId,t.revision)]);
+export const publicationReleaseContents=sqliteTable("publication_release_contents",{
+ projectId:text("project_id").notNull().references(()=>projects.id),chapterId:text("chapter_id").notNull(),
+ sourceHash:text("source_hash").notNull(),title:text("title").notNull(),body:text("body").notNull()
+},t=>[primaryKey({columns:[t.projectId,t.chapterId,t.sourceHash]})]);
+export const publicationReleaseItems=sqliteTable("publication_release_items",{
+ releaseId:text("release_id").notNull().references(()=>publicationReleases.id,{onDelete:"cascade"}),
+ chapterId:text("chapter_id").notNull(),sourceHash:text("source_hash").notNull(),position:integer("position").notNull(),
+ chapterRevision:integer("chapter_revision").notNull(),visible:integer("visible").notNull(),
+ publishedAt:text("published_at").notNull(),updatedAt:text("updated_at").notNull()
+},t=>[primaryKey({columns:[t.releaseId,t.chapterId]})]);

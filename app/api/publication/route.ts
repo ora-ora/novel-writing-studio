@@ -1,3 +1,4 @@
+import {captureCurrentRelease,captureReleaseStatements,listReleases,rollbackPlan,publicRollbackPreview,rollbackStatements} from "../../../lib/publication-releases";
 import {env} from "cloudflare:workers";
 import {privateResponse,requireAdmin} from "../../../lib/admin-auth";
 import {eventChapterStatement,chapterHash,normalizeTags,publicationPlan,PublicationChapter,PublicationProfile,SourceChapter,validateCover,withdrawPublication} from "../../../lib/publication";
@@ -9,15 +10,16 @@ export async function GET(request:Request){
  try{
   const projectId=new URL(request.url).searchParams.get("projectId")||"",d=env.DB!;
   const project=await d.prepare("SELECT title FROM projects WHERE id=? AND deleted_at IS NULL").bind(projectId).first<{title:string}>();if(!project)return fail("作品不存在",404);
-  const [profile,book,published,sources,history]=await Promise.all([
+  const [profile,book,published,sources,history,releases]=await Promise.all([
    d.prepare("SELECT * FROM publication_profiles WHERE project_id=?").bind(projectId).first<PublicationProfile>(),
    d.prepare("SELECT project_id,title,author,intro,tags,status,visible,revision,published_at,updated_at FROM published_books WHERE project_id=?").bind(projectId).first(),
    d.prepare("SELECT project_id,chapter_id,title,position,source_hash,revision,visible,published_at,updated_at FROM published_chapters WHERE project_id=? ORDER BY position,chapter_id").bind(projectId).all<PublicationChapter>(),
    d.prepare("SELECT c.id,c.title,c.position,LENGTH(c.body) AS words,LENGTH(TRIM(c.body))>0 AS hasBody,c.continuity_review AS review,COALESCE(p.visible,0) AS published,CASE WHEN p.visible=1 AND (p.title<>c.title OR p.body<>c.body) THEN 1 ELSE 0 END AS changed FROM chapters c LEFT JOIN published_chapters p ON p.project_id=c.project_id AND p.chapter_id=c.id WHERE c.project_id=? AND c.deleted_at IS NULL ORDER BY c.position,c.id").bind(projectId).all(),
-   d.prepare("SELECT id,revision,event,created_at FROM publication_events WHERE project_id=? ORDER BY revision DESC LIMIT 50").bind(projectId).all()
+   d.prepare("SELECT id,revision,event,created_at FROM publication_events WHERE project_id=? ORDER BY revision DESC LIMIT 50").bind(projectId).all(),
+   listReleases(d,projectId)
   ]);
   const chapters=sources.results;
-  return privateResponse(Response.json({profile:profile||{project_id:projectId,title:project.title,author:"",intro:"",tags:"",status:"ongoing",cover:"",revision:0},book,chapters,published:published.results,history:history.results}));
+  return privateResponse(Response.json({profile:profile||{project_id:projectId,title:project.title,author:"",intro:"",tags:"",status:"ongoing",cover:"",revision:0},book,chapters,published:published.results,history:history.results,releases}));
  }catch{return fail("发布信息暂时无法读取",503);}
 }
 export async function POST(request:Request){
@@ -36,6 +38,18 @@ export async function POST(request:Request){
    if(!result.meta.changes)return fail("公开信息已变化，请刷新",409);
    return privateResponse(Response.json({ok:true,revision}));
   }
+  if(data.action==="captureRelease"){
+   const revision=await captureCurrentRelease(d,projectId);
+   return privateResponse(Response.json({ok:true,revision}));
+  }
+  if(data.action==="previewRollback"||data.action==="rollback"){
+   const plan=await rollbackPlan(d,projectId,Number(data.targetRevision));
+   if(data.action==="previewRollback")return privateResponse(Response.json(publicRollbackPreview(plan)));
+   if(data.token!==plan.token)return fail("公开版本或恢复依据已变化，请重新预览",409);
+   if(plan.removedPrivate.length&&data.confirmRemoved!==true)return fail("目标版本会重新公开已从创作稿移除的章节，请明确确认",409);
+   const next=rollbackStatements(d,projectId,plan);await d.batch(next.statements);
+   return privateResponse(Response.json({ok:true,revision:next.revision,url:"/novels/"+encodeURIComponent(projectId)}));
+  }
   if(data.action==="withdraw"||data.action==="unpublishChapter"){
    await withdrawPublication(d,projectId,data.action==="unpublishChapter"?cut(data.chapterId,100):undefined);
    return privateResponse(Response.json({ok:true}));
@@ -47,6 +61,7 @@ export async function POST(request:Request){
    if(data.token!==plan.token)return fail("创作稿或公开信息已变化，请重新预览后发布",409);
    const time=new Date().toISOString(),revision=Number(plan.book?.revision||0)+1,p=plan.profile,eventId=projectId+":"+revision;
    const statements=[
+    ...(plan.book?[...captureReleaseStatements(d,projectId,Number(plan.book.revision),time)]:[]),
     d.prepare("INSERT INTO publication_events (id,project_id,revision,event,payload,created_at) VALUES (?,?,?,?,?,?)").bind(eventId,projectId,revision,"publish",JSON.stringify({format:2,before:plan.book,beforeChapterIds:plan.published.filter(c=>plan.chosen.some(s=>s.id===c.chapter_id)).map(c=>c.chapter_id),afterProfile:p,afterChapterIds:plan.chosen.map(c=>c.id),order:plan.order}),time),
     d.prepare("INSERT INTO published_books (project_id,title,author,intro,tags,status,cover,visible,revision,published_at,updated_at) VALUES (?,?,?,?,?,?,?,1,?,?,?) ON CONFLICT(project_id) DO UPDATE SET title=excluded.title,author=excluded.author,intro=excluded.intro,tags=excluded.tags,status=excluded.status,cover=excluded.cover,visible=1,revision=excluded.revision,updated_at=excluded.updated_at").bind(projectId,p.title,p.author,p.intro,p.tags,p.status,p.cover,revision,time,time)
    ];
@@ -57,6 +72,7 @@ export async function POST(request:Request){
     statements.push(d.prepare("INSERT INTO published_chapters (project_id,chapter_id,title,body,position,source_hash,revision,visible,published_at,updated_at) VALUES (?,?,?,?,?,?,?,1,?,?) ON CONFLICT(project_id,chapter_id) DO UPDATE SET title=excluded.title,body=excluded.body,position=excluded.position,source_hash=excluded.source_hash,revision=excluded.revision,visible=1,updated_at=excluded.updated_at").bind(projectId,c.id,c.title,c.body,plan.order.indexOf(c.id),plan.changes.find(ch=>ch.id===c.id)!.hash,(previous?.revision||0)+1,time,time));
    }
    statements.push(d.prepare("UPDATE published_chapters SET position=(SELECT CAST(key AS INTEGER) FROM json_each(?) WHERE value=published_chapters.chapter_id) WHERE project_id=? AND chapter_id IN (SELECT value FROM json_each(?))").bind(JSON.stringify(plan.order),projectId,JSON.stringify(plan.order)));
+   statements.push(...captureReleaseStatements(d,projectId,revision,time));
    await d.batch(statements);
    return privateResponse(Response.json({ok:true,revision,url:"/novels/"+encodeURIComponent(projectId)}));
   }

@@ -141,6 +141,13 @@
       "when": 1798603602266,
       "tag": "0019_p1_temporal_settings",
       "breakpoints": true
+    },
+    {
+      "idx": 20,
+      "version": "6",
+      "when": 1798604207075,
+      "tag": "0020_p2_publication_releases",
+      "breakpoints": true
     }
   ]
 }

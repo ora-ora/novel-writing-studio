@@ -1,11 +1,25 @@
 "use client";
-import {useEffect,useRef,useState} from "react";
+import {useEffect,useMemo,useRef,useState} from "react";
 import {Button} from "@/components/ui/button";
 import {AIRunner,consistencyRequest} from "./LongformPanel";
 import {parseJSON} from "@/lib/longform";
+import {paragraphDiff,applyParagraphChoices} from "@/lib/paragraph-diff";
 type Finding={severity:string;quote:string;referenceId:string;sourceLabel?:string;evidence:string;reason:string;suggestion:string};
 export function RevisionCompare({oldText,newText}:{oldText:string;newText:string}){
  return <details className="revision-compare"><summary>新旧版本对比</summary><div className="compare-columns"><section><strong>原文</strong><p>{oldText||"（原文为空）"}</p></section><section><strong>新稿 · 尚未采用</strong><p>{newText}</p></section></div></details>;
+}
+export function ParagraphMerge({oldText,newText,onApply}:{oldText:string;newText:string;onApply:(text:string)=>void}){
+ const hunks=useMemo(()=>paragraphDiff(oldText,newText),[oldText,newText]);
+ const all=useMemo(()=>hunks.flatMap((h,i)=>h.changed?[i]:[]),[hunks]);
+ const [selected,setSelected]=useState<number[]>(all);
+ useEffect(()=>setSelected(all),[all]);
+ if(!all.length)return null;
+ return <details className="revision-compare paragraph-merge"><summary>逐段比较与采用（{all.length} 处变化）</summary>
+  <p className="review-help">勾选使用新稿，取消勾选保留原文。应用选择只修改待采用草稿，不直接写入正文。</p>
+  <div className="longform-actions"><Button variant="outline" size="sm" onClick={()=>setSelected(all)}>全选新稿</Button><Button variant="outline" size="sm" onClick={()=>setSelected([])}>全部保留原文</Button></div>
+  {hunks.map((h,i)=>h.changed?<section key={i} className="paragraph-hunk"><label><input type="checkbox" checked={selected.includes(i)} onChange={e=>setSelected(old=>e.target.checked?[...old,i]:old.filter(v=>v!==i))}/> 采用变化 {i+1}</label><div className="compare-columns"><section><strong>原文</strong><p>{h.before||"（新增段落）"}</p></section><section><strong>新稿</strong><p>{h.after||"（删除段落）"}</p></section></div></section>:<p key={i} className="paragraph-unchanged">相同内容 · {h.after.length} 字</p>)}
+  <Button size="sm" onClick={()=>onApply(applyParagraphChoices(hunks,selected))}>将选择应用到待采用草稿</Button>
+ </details>;
 }
 export default function DraftReview({projectId,chapterId,text,auto,run,refresh,onFix,stop}:{projectId:string;chapterId:string;text:string;auto:boolean;run:AIRunner;refresh:number;onFix:(instruction:string)=>void;stop:()=>void}){
  const [busy,setBusy]=useState(false),[report,setReport]=useState<Finding[]|null>(null),[error,setError]=useState(""),[checkId,setCheckId]=useState(""),[stale,setStale]=useState(false),[resolutions,setResolutions]=useState<Record<string,string>>({});

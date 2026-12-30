@@ -124,10 +124,10 @@ export async function saveReferenceRun(database:D1Database,projectId:string,chap
  try{await backfillReferenceIndex(database,projectId,8);}catch{/* Existing unindexed runs remain in the exact fallback. */}
  return id;
 }
-export async function referenceInvalidationStatements(database:D1Database,projectId:string,type:string,id:string,exceptRunId?:string){
+export async function referenceInvalidationStatements(database:D1Database,projectId:string,type:string,id:string,exceptRunId?:string,orderOverride?:string[]){
  const rows=(await database.prepare("SELECT DISTINCT r.id,r.chapter_id,r.refs,r.adopted FROM reference_items i JOIN reference_runs r ON r.id=i.run_id WHERE i.project_id=? AND i.resource_type=? AND i.resource_id=? AND r.project_id=i.project_id AND r.stale=0 AND r.refs_indexed=1 UNION ALL SELECT id,chapter_id,refs,adopted FROM reference_runs WHERE project_id=? AND stale=0 AND refs_indexed=0").bind(projectId,type,id,projectId).all<{id:string;chapter_id:string|null;refs:string;adopted:number}>()).results;
  const affected:typeof rows=[];
- const order=type==="order"?(await database.prepare("SELECT id FROM chapters WHERE project_id=? AND deleted_at IS NULL ORDER BY position,id").bind(projectId).all<{id:string}>()).results.map(c=>c.id):[];
+ const order=type==="order"?(orderOverride??(await database.prepare("SELECT id FROM chapters WHERE project_id=? AND deleted_at IS NULL ORDER BY position,id").bind(projectId).all<{id:string}>()).results.map(c=>c.id)):[];
  for(const row of rows){
   if(row.id===exceptRunId)continue;
   const refs=parseJSON<Reference[]>(row.refs,[]).filter(ref=>ref.type===type&&ref.id===id);

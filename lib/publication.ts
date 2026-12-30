@@ -1,3 +1,4 @@
+import {captureReleaseStatements} from "./publication-releases";
 import {fingerprint} from "./longform";
 export type PublicationProfile={project_id:string;title:string;author:string;intro:string;tags:string;status:string;cover:string;revision:number;updated_at:string};
 export type PublicationChapter={project_id:string;chapter_id:string;title:string;body:string;position:number;source_hash:string;revision:number;visible:number;published_at:string;updated_at:string};
@@ -54,11 +55,13 @@ export async function withdrawalStatements(database:D1Database,projectId:string,
  const chapter=chapterId?await database.prepare("SELECT * FROM published_chapters WHERE project_id=? AND chapter_id=?").bind(projectId,chapterId).first():null;
  const eventId=projectId+":"+revision;
  const statements=[
+  ...captureReleaseStatements(database,projectId,Number(book.revision),createdAt),
   database.prepare("INSERT INTO publication_events (id,project_id,revision,event,payload,created_at) VALUES (?,?,?,?,?,?)").bind(eventId,projectId,revision,chapterId?"unpublish_chapter":"withdraw_book",JSON.stringify({format:2,book,chapterId:chapterId||null}),createdAt),
   database.prepare("UPDATE published_books SET revision=?,updated_at=?,visible=? WHERE project_id=?").bind(revision,createdAt,chapterId?book.visible:0,projectId)
  ];
  if(chapterId&&chapter)statements.push(eventChapterStatement(database,eventId,"before",chapterId,String(chapter.title),String(chapter.body),chapter as Record<string,unknown>));
  if(chapterId)statements.push(database.prepare("UPDATE published_chapters SET visible=0,updated_at=? WHERE project_id=? AND chapter_id=?").bind(createdAt,projectId,chapterId));
+ statements.push(...captureReleaseStatements(database,projectId,revision,createdAt));
  return statements;
 }
 export async function withdrawPublication(database:D1Database,projectId:string,chapterId?:string){const statements=await withdrawalStatements(database,projectId,chapterId);if(statements.length)await database.batch(statements);}
